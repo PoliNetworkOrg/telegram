@@ -8,6 +8,8 @@ export const BANNED_DOMAINS = [
   "goo.gl",
   "forms.gle",
   "docs.google.com",
+  "forms.cloud.microsoft",
+  "forms.office.com",
   "amazon.it/gp/student",
   "amazon.com/gp/student",
   "polinetwork.it",
