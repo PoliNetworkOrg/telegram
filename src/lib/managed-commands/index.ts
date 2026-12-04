@@ -9,7 +9,7 @@ import { conversations, createConversation } from "@grammyjs/conversations"
 import { hydrate } from "@grammyjs/hydrate"
 import { hydrateReply, parseMode } from "@grammyjs/parse-mode"
 import type { Api, CommandContext, Context, Middleware, MiddlewareObj, StorageAdapter } from "grammy"
-import { Composer, MemorySessionStorage } from "grammy"
+import { Composer, GrammyError, MemorySessionStorage } from "grammy"
 import type { BotCommand, BotCommandScope, Chat, Message } from "grammy/types"
 import type { Result } from "neverthrow"
 import { err, ok } from "neverthrow"
@@ -192,9 +192,18 @@ export interface CommandsMenuOptions {
    * @default false
    */
   blocking?: boolean
-  /** Called when updating a menu fails, the menu is retried the next time */
+  /**
+   * How long to wait after updating a menu fails before trying again, separately for the default menus and for each
+   * user in each chat. Longer if Telegram asks to wait longer.
+   * @default 1 minute
+   */
+  retryAfterMs?: number
+  /** Called when updating a menu fails, the menu is retried on a later update once {@link retryAfterMs} has passed */
   onError?: (error: unknown) => void
 }
+
+/** At most this many users are waiting to retry their menu, the ones that failed first are let go early */
+const MAX_MENU_RETRY_WAITS = 10_000
 
 export type ManagedCommandsOptions<
   OC extends Context,
@@ -240,6 +249,10 @@ export class ManagedCommands<
   private registeredTriggers = new Set<string>()
   private menus: Required<CommandsMenuOptions> | null
   private defaultMenus: Promise<void> | null = null
+  /** When the default menus can be tried again after failing */
+  private defaultMenusRetryAt = 0
+  /** When the menu of a user in a chat (`chat.id:from.id`) can be tried again after failing */
+  private userMenuRetryAt = new Map<string, number>()
   private groupAdminChecks = new WeakMap<object, Promise<boolean>>()
 
   /**
@@ -372,6 +385,7 @@ export class ManagedCommands<
             storage: options?.menus?.storage ?? new MemorySessionStorage<StoredCommandsMenu>(),
             refreshAfterMs: options?.menus?.refreshAfterMs ?? 60 * 60 * 1000,
             blocking: options?.menus?.blocking ?? false,
+            retryAfterMs: options?.menus?.retryAfterMs ?? 60 * 1000,
             onError: options?.menus?.onError ?? (() => {}),
           }
     // /help is handled below, no command can take its trigger
@@ -617,8 +631,16 @@ export class ManagedCommands<
     )
   }
 
-  /** Sets the default menus, once, retrying on the next update if it fails */
+  /** When a menu update that failed with `error` can be tried again */
+  private retryAt(error: unknown): number {
+    const wait = this.menus?.retryAfterMs ?? 0
+    const asked = error instanceof GrammyError ? (error.parameters.retry_after ?? 0) * 1000 : 0
+    return Date.now() + Math.max(wait, asked)
+  }
+
+  /** Sets the default menus, once, retrying on a later update if it fails */
   private setDefaultMenus(api: Api): Promise<void> {
+    if (!this.defaultMenus && Date.now() < this.defaultMenusRetryAt) return Promise.resolve()
     this.defaultMenus ??= Promise.all([
       api.setMyCommands(this.defaultMenu("private"), { scope: { type: "all_private_chats" } }),
       api.setMyCommands(this.defaultMenu("group"), { scope: { type: "all_group_chats" } }),
@@ -626,6 +648,7 @@ export class ManagedCommands<
       () => {},
       (error: unknown) => {
         this.defaultMenus = null
+        this.defaultMenusRetryAt = this.retryAt(error)
         this.menus?.onError(error)
       }
     )
@@ -644,9 +667,15 @@ export class ManagedCommands<
     const chatType = chat.type === "private" ? "private" : chat.type === "channel" ? null : "group"
     if (!chatType) return
 
+    const key = `${chat.id}:${from.id}`
+    const now = Date.now()
+    const retryAt = this.userMenuRetryAt.get(key)
+    if (retryAt !== undefined) {
+      if (now < retryAt) return
+      this.userMenuRetryAt.delete(key)
+    }
+
     try {
-      const key = `${chat.id}:${from.id}`
-      const now = Date.now()
       const saved = await menus.storage.read(key)
       if (!force && saved && now - saved.checkedAt < menus.refreshAfterMs) return
 
@@ -666,8 +695,24 @@ export class ManagedCommands<
       }
       await menus.storage.write(key, { commands, checkedAt: now })
     } catch (error) {
+      this.waitToRetryUserMenu(key, this.retryAt(error))
       menus.onError(error)
     }
+  }
+
+  private waitToRetryUserMenu(key: string, retryAt: number) {
+    const waits = this.userMenuRetryAt
+    if (waits.size >= MAX_MENU_RETRY_WAITS) {
+      const now = Date.now()
+      for (const [k, at] of waits) if (at <= now) waits.delete(k)
+      // still full: let go of the oldest waits (a Map iterates in insertion order)
+      for (const k of waits.keys()) {
+        if (waits.size < MAX_MENU_RETRY_WAITS) break
+        waits.delete(k)
+      }
+    }
+    waits.delete(key)
+    waits.set(key, retryAt)
   }
 
   /**

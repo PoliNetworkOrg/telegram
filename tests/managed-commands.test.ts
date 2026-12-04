@@ -8,7 +8,7 @@ import {
   type ManagedCommandsFlavor,
   type ManagedCommandsHooks,
 } from "@/lib/managed-commands"
-import { FakeTelegram } from "./harness/telegram"
+import { FakeTelegram, FakeTelegramError } from "./harness/telegram"
 
 vi.mock("@/modules", () => ({ modules: {} }))
 
@@ -290,6 +290,18 @@ describe("ManagedCommands: /help and menus tell exactly what can run", () => {
     ])
   })
 
+  it("runs commands limited by group lists only in the groups they allow", async () => {
+    const env = setup()
+    const bot = await env.bot
+    const { nobody } = env.users
+    const { allowed, excluded, plain } = env.groups
+
+    expect(await runs(env, bot, nobody, "local", allowed)).toBe(true)
+    expect(await runs(env, bot, nobody, "local", plain)).toBe(false)
+    expect(await runs(env, bot, nobody, "notexcluded", plain)).toBe(true)
+    expect(await runs(env, bot, nobody, "notexcluded", excluded)).toBe(false)
+  })
+
   it("asks Telegram about the user's admin status at most once per update", async () => {
     const env = setup()
     const bot = await env.bot
@@ -414,16 +426,64 @@ describe("ManagedCommands: commands menus", () => {
     }
   })
 
-  it("retries the default menus if setting them fails", async () => {
-    let fail = true
-    env.tg.on("setMyCommands", () => {
-      if (fail) throw new Error("network down")
-      return true
-    })
-    await env.tg.send(bot, env.users.nobody, "hello").catch(() => {})
-    fail = false
-    const retry = await env.tg.send(bot, env.users.nobody, "hello")
-    expect(retry.called("setMyCommands").length).toBeGreaterThanOrEqual(2)
+  it("retries the default menus if setting them fails, once the retry wait is over", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      let fail = true
+      env.tg.on("setMyCommands", () => {
+        if (fail) throw new Error("network down")
+        return true
+      })
+      await env.tg.send(bot, env.users.nobody, "hello").catch(() => {})
+      fail = false
+
+      const waiting = await env.tg.send(bot, env.users.nobody, "hello")
+      expect(waiting.called("setMyCommands")).toEqual([])
+
+      vi.setSystemTime(Date.now() + 61_000)
+      const retry = await env.tg.send(bot, env.users.nobody, "hello")
+      expect(retry.called("setMyCommands").map((c) => (c.payload.scope as { type: string }).type)).toEqual([
+        "all_private_chats",
+        "all_group_chats",
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("waits before retrying a user's menu that failed, without holding back other users", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      let fail = true
+      env.tg.on("setMyCommands", (payload) => {
+        if (fail && (payload.scope as { type: string }).type === "chat_member") {
+          throw new FakeTelegramError("Too Many Requests", 429)
+        }
+        return true
+      })
+      env.tg.setAdmin(env.groups.plain, env.users.admin)
+
+      const failed = await env.tg.send(bot, env.users.admin, "hello", { chat: env.groups.plain })
+      expect(failed.called("setMyCommands")).toHaveLength(3) // the defaults and the user's own
+      fail = false
+
+      // no Telegram calls and no permission checks for this user and chat while waiting
+      const lookups = env.lookups()
+      const waiting = await env.tg.send(bot, env.users.admin, "hello", { chat: env.groups.plain })
+      expect(waiting.calls).toEqual([])
+      expect(env.lookups()).toBe(lookups)
+
+      // the same user elsewhere, and other users in the same chat, are not held back
+      const other = await env.tg.send(bot, env.users.mod, "hello", { chat: env.groups.plain })
+      expect(other.called("setMyCommands")).toHaveLength(1)
+
+      vi.setSystemTime(Date.now() + 61_000)
+      const retry = await env.tg.send(bot, env.users.admin, "hello", { chat: env.groups.plain })
+      expect(retry.called("getChatMember")).toHaveLength(1)
+      expect(retry.called("setMyCommands")).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
