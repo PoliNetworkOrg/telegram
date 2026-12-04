@@ -23,6 +23,8 @@ describe("banned domains", () => {
     "https://mateapp.it:443/x",
     "https://evil.com@mateapp.it",
     "https://amazon.it/gp/student/x",
+    "https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=AAAAAAAAA",
+    "https://forms.office.com/r/AAAAAAAAAA",
   ])("bans %s", (text) => {
     expect(banned(text)).toBe(true)
   })
@@ -33,6 +35,7 @@ describe("banned domains", () => {
     "https://notmateapp.it",
     "https://orbit.ly",
     "https://example.com/mateapp.it-review",
+    "https://forms.cloud.microsoft.example.com/Pages/ResponsePage.aspx",
     "hello world",
   ])("does not ban %s", (text) => {
     expect(banned(text)).toBe(false)
