@@ -129,12 +129,12 @@ after a confirmed insertion; caller retries and the resumed orchestrator deliver
 so a crash in between is recovered without duplicate history. Older jobs without this recovery
 data keep their original behavior.
 
-Grant socket messages accept both the legacy `adminId` and the new `{ sub, telegramId,
-displayName }` actor. A dashboard user without a linked Telegram account can therefore be shown
-by display name in the grants topic.
+Grant socket messages name their author with the `{ sub, telegramId, displayName }` actor. A
+dashboard user without a linked Telegram account can therefore be shown by display name in the
+grants topic.
 
 Validate token acquisition, service-only ingestion, actor isolation, socket expiry/reconnect and
 audit retry/deduplication in a test environment. Unit tests do not verify real IdP, Telegram or Key
 Vault connectivity. Keep Redis persistence so pending audits survive a rollback/restart. Bot images
-from before this cleanup still call the backend anonymously; rolling back to one needs the
-backend's `LEGACY_ANONYMOUS=allow`.
+from before this cleanup still call the backend anonymously, which the backend refuses since
+v4.0.1 (it no longer has `LEGACY_ANONYMOUS`), so they cannot be rolled back to.
