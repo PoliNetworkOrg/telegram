@@ -1,7 +1,7 @@
 import { type TelegramSocket, WS_PATH } from "@polinetwork/backend"
 import * as parser from "@socket.io/devalue-parser"
 import type { User } from "grammy/types"
-import { io, type Socket } from "socket.io-client"
+import { io } from "socket.io-client"
 import { serviceTokens } from "@/backend"
 import { env } from "@/env"
 import { Module } from "@/lib/modules"
@@ -9,7 +9,7 @@ import { logger } from "@/logger"
 import { MessageUserStorage } from "@/middlewares/message-user-storage"
 import { duration } from "@/utils/duration"
 import type { ModuleShared } from "@/utils/types"
-import { IdempotentPosts, type PostRegulationEvents, postRegulation } from "./post-regulation"
+import { IdempotentPosts, postRegulation } from "./post-regulation"
 import type { TgLogger } from "./tg-logger"
 import type { GrantActor } from "./tg-logger/types"
 import { SocketTokenAuth } from "./websocket-auth"
@@ -47,19 +47,13 @@ type SocketError = {
   type: string
 }
 
-/** The backend's commands, plus the ones the bot handles before `@polinetwork/backend` exports them. */
-type BotSocket =
-  TelegramSocket extends Socket<infer ToClient, infer ToServer>
-    ? Socket<ToClient & PostRegulationEvents, ToServer>
-    : never
-
 /**
  * WebSocket to handle from-backend communication
  *
  * @param bot - The telegram bot instance
  */
 export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger }> {
-  private io: BotSocket
+  private io: TelegramSocket
   private lastErrorCode: string | null = null
   private tokenAuth = new SocketTokenAuth(serviceTokens, { logger })
   private regulationPosts = new IdempotentPosts()
