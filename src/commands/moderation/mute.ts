@@ -20,28 +20,44 @@ export const mute = new CommandsCollection<CommandAccess>("Muting")
         optional: false,
         description: `How long to mute the user. ${duration.formatDesc}`,
       },
+      {
+        key: "reasonOrUser",
+        optional: true,
+        description:
+          "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to mute",
+        type: numberOrString,
+      },
       { key: "reason", optional: true, description: "Optional reason to mute the user" },
     ],
     description: "Temporary mute a user from a group",
     scope: "group",
-    reply: "required",
+    reply: "optional",
     permissions: {
       requiredPermissions: [PERMISSION.moderate],
       allowTelegramChatAdmins: true,
     },
     handler: async ({ args, context, repliedTo, authorization }) => {
-      if (!repliedTo.from) {
-        logger.error("tmute: no repliedTo.from field (the msg was sent in a channel)")
+      const userOverload = await getOverloadUser(context, repliedTo, args.reasonOrUser, args.reason)
+      if (userOverload.isErr()) {
+        void ephemeral(
+          context,
+          repliedTo
+            ? fmt(({ n }) => n`There was an error`)
+            : fmt(({ n }) => n`Target user not found, please try replying to their message`)
+        )
+        logger.error({ args, repliedTo }, `TMUTE: ${userOverload.error}`)
         return
       }
 
+      const { user, reason } = userOverload.value
+
       const res = await Moderation.mute(
-        repliedTo.from,
+        user,
         context.chat,
         moderatorFor(context.from, authorization),
         args.duration,
-        [repliedTo],
-        args.reason
+        repliedTo ? [repliedTo] : undefined,
+        reason
       )
       if (res.isErr()) void ephemeral(context, res.error.fmtError)
     },
