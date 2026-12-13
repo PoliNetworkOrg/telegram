@@ -10,7 +10,18 @@ import { type Duration, duration } from "@/utils/duration"
 import { fmt, fmtUser } from "@/utils/format"
 import { modules } from ".."
 import type { AuditType } from "../audit"
-import type { ModerationAction, ModerationError, ModerationErrorCode, Moderator, PreDeleteResult } from "./types"
+import type {
+  DeleteMessagesError,
+  ModerationAction,
+  ModerationError,
+  ModerationErrorCode,
+  Moderator,
+  PreDeleteResult,
+} from "./types"
+
+// Telegram does not allow bots to delete messages older than 48 hours, even as admins:
+// https://core.telegram.org/bots/api#deletemessage
+const DELETE_MAX_AGE_S = 48 * 60 * 60
 
 /** A person moderating through a command or menu that `decision` allowed. */
 export function moderatorFor(user: User, decision: Decision): Moderator {
@@ -270,22 +281,41 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     messages: Message[],
     executor: User,
     reason: string
-  ): Promise<Result<PreDeleteResult | null, "DELETE_ERROR" | "NOT_FOUND">> {
+  ): Promise<Result<PreDeleteResult | null, DeleteMessagesError>> {
     if (messages.length === 0) return ok(null)
 
+    const minDate = Date.now() / 1000 - DELETE_MAX_AGE_S
+    const deletable = messages.filter((m) => m.date > minDate)
+    if (deletable.length < messages.length) {
+      logger.warn(
+        {
+          tooOldMessages: messages.filter((m) => m.date <= minDate).map((m) => [m.chat.id, m.message_id]),
+          executor,
+        },
+        "[Moderation:deleteMessages] skipping message(s) older than 48h, bots cannot delete them"
+      )
+    }
+    if (deletable.length === 0) return err("TOO_OLD")
+
     const tgLogger = modules.get("tgLogger")
-    const preRes = await tgLogger.preDelete(messages, reason, executor)
+    const preRes = await tgLogger.preDelete(deletable, reason, executor)
     if (preRes === null || preRes.count === 0) return err("NOT_FOUND")
 
     let delCount = 0
-    for (const [chatId, mIds] of groupMessagesByChat(messages)) {
-      const delOk = await modules.shared.api.deleteMessages(chatId, mIds).catch(() => false)
+    for (const [chatId, mIds] of groupMessagesByChat(deletable)) {
+      const delOk = await modules.shared.api.deleteMessages(chatId, mIds).catch((error: unknown) => {
+        logger.error(
+          { err: error, chatId, messageIds: mIds },
+          "[Moderation:deleteMessages] Telegram refused to delete message(s)"
+        )
+        return false
+      })
       if (delOk) delCount += mIds.length
     }
 
     if (delCount === 0) {
       logger.error(
-        { initialMessages: messages, executor, forwardedCount: preRes.count, deletedCount: 0 },
+        { initialMessages: deletable, executor, forwardedCount: preRes.count, deletedCount: 0 },
         "[Moderation:deleteMessages] no message(s) could be deleted"
       )
       if (preRes.logMessageIds.length > 0)
@@ -296,7 +326,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     if (delCount / preRes.count < 0.2) {
       logger.warn(
         {
-          initialMessages: messages,
+          initialMessages: deletable,
           executor,
           forwardedCount: preRes.count,
           deletedCount: delCount,

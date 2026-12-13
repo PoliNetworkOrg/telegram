@@ -99,10 +99,11 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>("r
         const res = await Moderation.deleteMessages([data.message], ctx.from, "[REPORT] resolved with delete")
         if (res.isErr())
           return {
-            feedback:
-              res.error === "DELETE_ERROR"
-                ? "❌ There was an error deleting the message(s)"
-                : "☑️ Message(s) already deleted or unreachable",
+            feedback: {
+              DELETE_ERROR: "❌ There was an error deleting the message(s)",
+              NOT_FOUND: "☑️ Message(s) already deleted or unreachable",
+              TOO_OLD: "⏳ Message older than 48h, bots cannot delete it: delete it manually",
+            }[res.error],
           }
 
         await editReportMessage(data, ctx, "🗑 Delete")
