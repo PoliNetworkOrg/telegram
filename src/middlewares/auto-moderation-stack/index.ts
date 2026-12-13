@@ -27,6 +27,11 @@ type ModerationFlavor<C extends Context> = C & {
 }
 type ModerationContext<C extends Context> = Filter<ModerationFlavor<C>, "message" | "edited_message">
 
+// grammY expands "::url" to message and channel_post only, so edits must be listed explicitly:
+// otherwise a message can be edited to add a forbidden link after it passed the check (#105)
+type LinkQuery = "::url" | "::text_link" | "edited_message::url" | "edited_message::text_link"
+const LINK_QUERIES: LinkQuery[] = ["::url", "::text_link", "edited_message::url", "edited_message::text_link"]
+
 const debouncedError = throttle((error: unknown, msg: string) => {
   logger.error({ error }, msg)
 }, 1000 * 60)
@@ -69,7 +74,7 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
 
     // register all middlewares
     filtered
-      .on(["::url", "::text_link"])
+      .on(LINK_QUERIES)
       .fork()
       .use(measureForkDuration("auto_moderation_link_duration"))
       .use((ctx) => this.linkHandler(ctx))
@@ -104,7 +109,7 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
    * Handles messages containing links.
    * If a link is not allowed, mutes the user for 1 minute and deletes the message.
    */
-  private async linkHandler(ctx: Filter<ModerationContext<C>, "::url" | "::text_link">) {
+  private async linkHandler(ctx: Filter<ModerationContext<C>, LinkQuery>) {
     const message = ctx.msg
     // extract all links from the message, might be inside entities, or inside the message text body
     const links = ctx
