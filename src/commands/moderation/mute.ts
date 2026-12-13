@@ -25,7 +25,6 @@ export const mute = new CommandsCollection<CommandAccess>("Muting")
         optional: true,
         description:
           "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to mute",
-        type: numberOrString,
       },
       { key: "reason", optional: true, description: "Optional reason to mute the user" },
     ],
@@ -70,7 +69,6 @@ export const mute = new CommandsCollection<CommandAccess>("Muting")
         optional: true,
         description:
           "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to mute",
-        type: numberOrString,
       },
       { key: "reason", optional: true, description: "Optional reason to mute the user" },
     ],

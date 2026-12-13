@@ -44,9 +44,18 @@ describe("moderation commands accept a user instead of a reply (#126)", () => {
   it("/tban <duration> <user id> reason", () => {
     const args = parse(ban, "/tban 1d 123456 posting ads")
 
-    expect(args.reasonOrUser).toBe(123456)
+    expect(args.reasonOrUser).toBe("123456") // kept as text, read as an id only without a reply
     expect(args.reason).toBe("posting ads")
     expect(args.duration).toMatchObject({ raw: "1d" })
+  })
+
+  it.each([
+    [kick, "/kick 0 warnings"],
+    [ban, "/ban 007 warnings"],
+    [mute, "/mute 1e3 times"],
+  ])("does not turn a numeric first word into a number: %#", (collection, text) => {
+    const [first] = text.split(" ").slice(1)
+    expect(parse(collection, text).reasonOrUser).toBe(first)
   })
 
   it("/tmute <duration> as a reply keeps the words as the reason", () => {

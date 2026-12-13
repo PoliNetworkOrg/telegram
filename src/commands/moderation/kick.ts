@@ -4,7 +4,6 @@ import { CommandsCollection } from "@/lib/managed-commands"
 import { logger } from "@/logger"
 import { Moderation, moderatorFor } from "@/modules/moderation"
 import { ephemeral } from "@/utils/messages"
-import { numberOrString } from "@/utils/types"
 import { getOverloadUser } from "@/utils/users"
 
 export const kick = new CommandsCollection<CommandAccess>("Kicking").createCommand({
@@ -15,7 +14,6 @@ export const kick = new CommandsCollection<CommandAccess>("Kicking").createComma
       optional: true,
       description:
         "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to kick",
-      type: numberOrString,
     },
     { key: "reason", optional: true, description: "Optional reason to kick the user" },
   ],

@@ -19,7 +19,6 @@ export const ban = new CommandsCollection<CommandAccess>("Banning")
         optional: true,
         description:
           "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to ban",
-        type: numberOrString,
       },
       { key: "reason", optional: true, description: "Optional reason to ban the user" },
     ],
@@ -68,7 +67,6 @@ export const ban = new CommandsCollection<CommandAccess>("Banning")
         optional: true,
         description:
           "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to ban",
-        type: numberOrString,
       },
       { key: "reason", optional: true, description: "Optional reason to ban the user" },
     ],

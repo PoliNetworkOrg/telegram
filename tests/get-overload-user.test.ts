@@ -41,10 +41,15 @@ describe("getOverloadUser", () => {
       expect(getTelegramId).not.toHaveBeenCalled()
     })
 
-    it("keeps a reason that starts with a number", async () => {
-      const res = await getOverloadUser(contextWith(null), reply(target), 3, "warnings ignored")
+    it.each([
+      ["0", "warnings", "0 warnings"],
+      ["007", "warnings", "007 warnings"],
+      ["1e3", undefined, "1e3"],
+      ["2", undefined, "2"],
+    ])("keeps a reason starting with %s exactly as typed", async (first, second, expected) => {
+      const res = await getOverloadUser(contextWith(null), reply(target), first, second)
 
-      expect(res._unsafeUnwrap().reason).toBe("3 warnings ignored")
+      expect(res._unsafeUnwrap().reason).toBe(expected)
     })
 
     it("fails when the replied message has no author (a channel post)", async () => {
@@ -59,6 +64,13 @@ describe("getOverloadUser", () => {
       const res = await getOverloadUser(contextWith(target), null, 42, "spam")
 
       expect(res._unsafeUnwrap()).toEqual({ user: target, reason: "spam" })
+    })
+
+    it("targets a user id typed as text", async () => {
+      const res = await getOverloadUser(contextWith(target), null, "42", "spam")
+
+      expect(res._unsafeUnwrap()).toEqual({ user: target, reason: "spam" })
+      expect(getTelegramId).not.toHaveBeenCalled()
     })
 
     it("resolves a username through the username cache", async () => {
