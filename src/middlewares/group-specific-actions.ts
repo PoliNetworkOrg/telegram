@@ -16,6 +16,9 @@ const TARGET_GROUPS: Record<string, number> = {
 
 const TARGET_GROUP_IDS_SET = new Set(Object.values(TARGET_GROUPS))
 
+// edits are checked too, otherwise a compliant message can be edited into one that breaks the rules
+type TextMessageContext<C extends Context> = Filter<C, "message:text" | "edited_message:text">
+
 function groupSpecificHashtags(groupId: number): string[] {
   switch (groupId) {
     case TARGET_GROUPS.alloggi:
@@ -34,7 +37,7 @@ export class GroupSpecificActions<C extends TelemetryContextFlavor<Context>> ext
     super("group_specific_actions")
     this.composer
       .filter((ctx) => !!ctx.chatId && TARGET_GROUP_IDS_SET.has(ctx.chatId))
-      .on("message:text", async (ctx, next) => {
+      .on(["message:text", "edited_message:text"], async (ctx, next) => {
         if (ctx.from.id === ctx.me.id) return next() // skip if bot
         const userId = ctx.from.id
         // RFC v3 §10.2: `tg:trusted` is exempt from the hashtag rules
@@ -76,7 +79,7 @@ export class GroupSpecificActions<C extends TelemetryContextFlavor<Context>> ext
         if (check.isOk()) return next()
 
         const res = await Moderation.deleteMessages(
-          [ctx.message],
+          [ctx.msg],
           ctx.me,
           `User did not follow group rules:\n${check.error}`
         )
@@ -99,19 +102,19 @@ export class GroupSpecificActions<C extends TelemetryContextFlavor<Context>> ext
       })
   }
 
-  private checkAlloggi(ctx: Filter<C, "message:text">): Result<void, string> {
+  private checkAlloggi(ctx: TextMessageContext<C>): Result<void, string> {
     return this.checkHashtags(ctx, groupSpecificHashtags(ctx.chatId))
   }
 
-  private checkRipetizioni(ctx: Filter<C, "message:text">): Result<void, string> {
+  private checkRipetizioni(ctx: TextMessageContext<C>): Result<void, string> {
     return this.checkHashtags(ctx, groupSpecificHashtags(ctx.chatId))
   }
 
-  private checkBooks(ctx: Filter<C, "message:text">): Result<void, string> {
+  private checkBooks(ctx: TextMessageContext<C>): Result<void, string> {
     return this.checkHashtags(ctx, groupSpecificHashtags(ctx.chatId))
   }
 
-  private checkHashtags(ctx: Filter<C, "message:text">, requiredHashtags: string[]): Result<void, string> {
+  private checkHashtags(ctx: TextMessageContext<C>, requiredHashtags: string[]): Result<void, string> {
     const hashtags = ctx.entities("hashtag").map((e) => e.text.toLowerCase())
     const hasRequired = requiredHashtags.some((tag) => hashtags.includes(tag.toLowerCase()))
     if (!hasRequired) {
