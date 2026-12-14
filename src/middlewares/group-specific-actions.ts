@@ -89,12 +89,15 @@ export class GroupSpecificActions<C extends TelemetryContextFlavor<Context>> ext
         }
 
         // only the author sees the notice, so it doesn't clutter the group
-        void ephemeral(
+        const notice = await ephemeral(
           ctx,
           fmt(({ b, n }) => [b`${fmtUser(ctx.from)} you sent an invalid message`, b`Reason:`, n`${check.error}`], {
             sep: "\n",
           })
         )
+        if (!notice) {
+          logger.warn({ chatId: ctx.chatId, userId }, "GroupSpecificActions: cannot send the rule notice")
+        }
       })
   }
 
