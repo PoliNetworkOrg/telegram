@@ -17,7 +17,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "GPL-3.0-only",
   "devDependencies": {
     "@biomejs/biome": "2.3.11",
     "@trpc/server": "11.5.1",
