@@ -43,7 +43,12 @@ async function handleInterrupt(ctx: CallbackCtx<Context>, target: User) {
   return { error: null }
 }
 
-type Error = ApiOutput["tg"]["grants"]["interrupt"]["error"] | "DELETE_ERROR" | "DELETE_NOT_FOUND" | null
+type Error =
+  | ApiOutput["tg"]["grants"]["interrupt"]["error"]
+  | "DELETE_ERROR"
+  | "DELETE_NOT_FOUND"
+  | "DELETE_TOO_OLD"
+  | null
 const getFeedback = (error: Error): string | null => {
   switch (error) {
     case null:
@@ -58,6 +63,8 @@ const getFeedback = (error: Error): string | null => {
       return "☑️ Message already deleted or is unreachable"
     case "DELETE_ERROR":
       return "⁉️ Cannot delete message, please check logs"
+    case "DELETE_TOO_OLD":
+      return "⏳ Message older than 48h, bots cannot delete it: delete it manually"
   }
 }
 
@@ -78,7 +85,9 @@ async function handleDelete(ctx: CallbackCtx<Context>, data: GrantedMessage): Pr
 
   if (res.isErr()) {
     return {
-      error: res.error === "NOT_FOUND" ? "DELETE_NOT_FOUND" : "DELETE_ERROR",
+      error: ({ NOT_FOUND: "DELETE_NOT_FOUND", TOO_OLD: "DELETE_TOO_OLD", DELETE_ERROR: "DELETE_ERROR" } as const)[
+        res.error
+      ],
     }
   }
 

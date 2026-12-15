@@ -38,11 +38,6 @@ export type PostRegulationPayload = {
   idempotencyKey: string
 }
 
-/** The `postRegulation` command; to be dropped once a published `@polinetwork/backend` exports it. */
-export type PostRegulationEvents = {
-  postRegulation: (data: PostRegulationPayload, cb: (error: string | null, result?: PostedMessages) => void) => void
-}
-
 /** The messages posted; on failure, the ones posted before it (a partial post), possibly none. */
 export type PostedMessages = { messageIds: number[] }
 export type PostRegulationResult = { error: string | null } & PostedMessages
