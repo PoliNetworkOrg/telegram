@@ -40,12 +40,17 @@ export async function getOverloadUser<C extends Context>(
       // error
       return new Err("[getOverloadUser] no repliedTo.from field (the msg was sent in a channel)")
     }
-    return new Ok({ user: repliedTo.from, reason: [firstArg, secondArg].filter(Boolean).join(" ") })
+    // as a reply both arguments are the reason, kept as typed (e.g. "0 warnings", "007")
+    const reason = [firstArg, secondArg].filter((arg) => arg !== undefined && arg !== "").join(" ")
+    return new Ok({ user: repliedTo.from, reason })
   }
 
-  if (!firstArg) return new Err("[getOverloadUser] No firstArg passed (without repliedTo)")
+  if (firstArg === undefined || firstArg === "")
+    return new Err("[getOverloadUser] No firstArg passed (without repliedTo)")
 
-  const userId = typeof firstArg === "number" ? firstArg : await getTelegramId(firstArg).catch(() => null)
+  // without a reply the first argument is the target: all digits is a user id, anything else a username
+  const target = typeof firstArg === "string" && /^\d+$/.test(firstArg) ? Number(firstArg) : firstArg
+  const userId = typeof target === "number" ? target : await getTelegramId(target).catch(() => null)
   if (!userId) return new Err("[getOverloadUser] Cannot retrieve the userId from arg or redis")
 
   const user = await getUser(userId, context).catch(() => null)
