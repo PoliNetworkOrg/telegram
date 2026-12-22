@@ -91,11 +91,11 @@ function authorizeReportAction(ctx: CallbackCtx<Context>, button: string, permis
  */
 export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
   "report-command",
+  (report) => report.message.from.id,
   [
     [
       {
         text: "✅ Ignore",
-        action: "ignore_report",
         cb: async ({ data, ctx }) => {
           await editReportMessage(data, ctx, "✅ Ignore")
           return RESOLVED
@@ -103,7 +103,6 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
       },
       {
         text: "🗑 Del",
-        action: "delete_message",
         cb: async ({ data, ctx }) => {
           if (!(await authorizeReportAction(ctx, "del", PERMISSION.messagesDelete)).allowed) return NOT_ALLOWED
           const res = await Moderation.deleteMessages([data.message], ctx.from, "[REPORT] resolved with delete")
@@ -124,7 +123,6 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
     [
       {
         text: "👢 Kick",
-        action: "kick",
         cb: async ({ data, ctx }) => {
           const authorization = await authorizeReportAction(ctx, "kick", PERMISSION.moderate)
           if (!authorization.allowed) return NOT_ALLOWED
@@ -146,7 +144,6 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
       },
       {
         text: "🚫 Ban",
-        action: "ban",
         cb: async ({ data, ctx }) => {
           const authorization = await authorizeReportAction(ctx, "ban", PERMISSION.moderate)
           if (!authorization.allowed) return NOT_ALLOWED
@@ -171,7 +168,6 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
     [
       {
         text: "🚨 Start BAN ALL 🚨",
-        action: "ban_all",
         cb: async ({ data, ctx }) => {
           const authorization = await authorizeReportAction(ctx, "ban_all", PERMISSION.moderateGlobal)
           if (!authorization.allowed) return NOT_ALLOWED

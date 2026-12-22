@@ -6,11 +6,10 @@ import { logger } from "@/logger"
 const generateMenu = MenuGenerator.getInstance().create<{
   messageId: number
   chatId: number
-}>("test-name", [
+}>("test-name", ({ chatId }) => chatId, [
   [
     {
       text: "🗑 Delete + 🚫 Ban",
-      action: "test",
       cb: async ({ ctx, data }) => {
         await ctx.editMessageText(`${ctx.msg?.text ?? ""}\nBAN`, { reply_markup: ctx.msg?.reply_markup ?? undefined })
         logger.info({ data }, "TESTSTESTSTSTE")
@@ -21,7 +20,6 @@ const generateMenu = MenuGenerator.getInstance().create<{
   [
     {
       text: "TEST 1",
-      action: "test",
       cb: () => {
         logger.info("TEST 1")
         return null
@@ -29,7 +27,6 @@ const generateMenu = MenuGenerator.getInstance().create<{
     },
     {
       text: "TEST 2",
-      action: "test",
       cb: () => {
         logger.info("TEST 2")
         return null

@@ -9,7 +9,6 @@ import { KeyedQueue } from "@/utils/keyed-queue"
 import type { MaybePromise } from "@/utils/types"
 
 const MENU_DATA_TTL_SECONDS = 60 * 60 * 24 * 30
-const MAX_ACTION_TURN_MS = 30_000
 const CONSTANTS = {
   prefix: "menugen",
   maxRows: 100,
@@ -26,13 +25,11 @@ type Callback<T, C extends Context> = (params: {
 
 type MenuButton<T, C extends Context> = {
   text: string
-  /**
-   * The type of action, e.g. `ban`. Presses of the same type run one at a time across every message and menu, so
-   * give the same type to buttons that do the same thing.
-   */
-  action: string
   cb: Callback<T, C>
 }
+
+/** The id of the user the buttons act on, or `null` when it cannot be told from the data. */
+type GetTarget<T> = (data: T) => number | null
 
 type MenuOptions = {
   ttlSeconds?: number
@@ -50,6 +47,7 @@ class Menu<T, C extends Context = Context> {
 
   constructor(
     private hashedId: string,
+    private getTarget: GetTarget<T>,
     private items: MenuButton<T, C>[][],
     public onExpiredButtonPress?: Callback<null, C>,
     options: MenuOptions = {}
@@ -85,13 +83,28 @@ class Menu<T, C extends Context = Context> {
     return this.items[row]?.[col]
   }
 
-  /**
-   * Runs a button like a database transaction: it reads the current data, acts on it and saves the outcome. If the
-   * callback throws nothing is saved, so the button can be pressed again.
-   */
-  async press(button: MenuButton<T, C>, ctx: CallbackCtx<C>, keyboardId: string): Promise<PressOutcome> {
+  /** Runs a button when no other action on the same target is running. */
+  async press(
+    button: MenuButton<T, C>,
+    ctx: CallbackCtx<C>,
+    keyboardId: string,
+    targets: KeyedQueue
+  ): Promise<PressOutcome> {
     const data = await this.dataStorage.read(keyboardId)
-    if (!data) return { status: this.dataStorage.ready() ? "gone" : "unavailable" }
+    if (!data) return this.missingData()
+
+    const target = this.getTarget(data)
+    const key = target === null ? `keyboard:${keyboardId}` : `user:${target}`
+    return await targets.run(key, () => this.act(button, ctx, keyboardId))
+  }
+
+  /**
+   * Works like a database transaction: it reads the current data, acts on it and saves the outcome. If the callback
+   * throws nothing is saved, so the button can be pressed again.
+   */
+  private async act(button: MenuButton<T, C>, ctx: CallbackCtx<C>, keyboardId: string): Promise<PressOutcome> {
+    const data = await this.dataStorage.read(keyboardId)
+    if (!data) return this.missingData()
 
     const result = await button.cb({ data, ctx })
     try {
@@ -102,6 +115,10 @@ class Menu<T, C extends Context = Context> {
       logger.error({ err: error, keyboardId }, "[MenuGen] Cannot save the outcome of an action")
     }
     return { status: "done", feedback: result?.feedback }
+  }
+
+  private missingData(): PressOutcome {
+    return { status: this.dataStorage.ready() ? "gone" : "unavailable" }
   }
 }
 
@@ -164,11 +181,10 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
   private composer: Composer<C> = new Composer<C>()
   private menus: Map<string, Menu<unknown>> = new Map()
   /**
-   * One queue per type of action. It can live in memory because a single instance of the bot receives the updates,
-   * and a press left pending by a restart must not run later on its own. Different buttons of the same message do
-   * not overlap either: `getUpdateConcurrencyKeys` keeps the presses on a message in order.
+   * One queue per target. It can live in memory because a single instance of the bot receives the updates, and a
+   * press left pending by a restart must not run later on its own.
    */
-  private actions = new KeyedQueue(MAX_ACTION_TURN_MS)
+  private targets = new KeyedQueue()
 
   private constructor() {
     this.composer.on("callback_query:data", async (ctx, next) => {
@@ -195,7 +211,7 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
       try {
         const button = menu.getButton(row, col)
         const outcome: PressOutcome = button
-          ? await this.actions.run(button.action, () => menu.press(button, ctx, keyboardId))
+          ? await menu.press(button, ctx, keyboardId, this.targets)
           : { status: "gone" }
         await MenuGenerator.showOutcome(ctx, menu, outcome)
       } catch (error) {
@@ -234,14 +250,15 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
   /**
    * Creates an inline keyboard in which buttons have specific callbacks.
    *
-   * Presses run like database transactions: one at a time for each type of action, each on the data left by the
-   * previous ones. A callback that settles the matter must return `deleteData`, so that a press already waiting in
-   * the queue, from another moderator or on another button, does nothing.
+   * Presses run like database transactions: two actions on the same target never overlap, even from different
+   * buttons, messages or menus, and each one finds the data left by the previous ones. A callback that settles the
+   * matter must return `deleteData`, so that a press already waiting in the queue does nothing.
    *
    * @typeParam T - The type of the data associated with each menu instance.
    * @param id - A unique identifier for the menu, used to generate a hash for distinguishing different menus.
+   * @param getTarget - Returns the user the buttons act on, given the menu data.
    * @param items - A 2D array representing the grid layout of the menu buttons, where
-   *   each inner array is a row of button with an object specifying its text, type of action and callback.
+   *   each inner array is a row of button with an object specifying its text and callback.
    *   The callback has access to the menu data and to the callbackQuery context, returns
    *   an optional string to display a specific alert to the user.
    * @param onExpiredButtonPress - Optional callback executed when a button is pressed but the
@@ -252,6 +269,7 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
    */
   create<T>(
     id: string,
+    getTarget: GetTarget<T>,
     items: MenuButton<T, C>[][],
     onExpiredButtonPress?: Callback<null, C>,
     options?: MenuOptions
@@ -262,7 +280,7 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
       throw new Error(`[MenuGen] Menu with id ${id} already exists`)
     }
 
-    const menu = new Menu<T, C>(hash, items, onExpiredButtonPress, options)
+    const menu = new Menu<T, C>(hash, getTarget, items, onExpiredButtonPress, options)
     this.menus.set(hash, menu as Menu<unknown>)
     return (data: T) => menu.generateKeyboard(data)
   }

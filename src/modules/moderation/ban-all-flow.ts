@@ -14,6 +14,8 @@ export const BAN_ALL_QUEUE_CONFIG = {
   // Supports about 92 full 648-chat flows while limiting first-attempt starts
   // to about 83 minutes of work at the configured rate.
   MAX_OUTSTANDING_EXECUTOR_JOBS: 60_000,
+  // Longer than a full backlog takes, so that a flow stuck in Redis cannot stand in for a new one.
+  MAX_REUSABLE_FLOW_AGE_MS: 2 * 60 * 60 * 1000,
 } as const
 
 export type BanJobCommand = "ban" | "unban"
@@ -97,6 +99,10 @@ export function assertBanAllQueueCapacity(outstandingJobs: number, requestedJobs
   throw new BanAllQueueCapacityError(outstandingJobs, requestedJobs, maximumJobs)
 }
 
+export function banAllTargetId(target: BanAll["target"]): number {
+  return typeof target === "number" ? target : target.id
+}
+
 /** Creates a stable parent job ID for retry-safe network moderation. */
 export function banAllFlowId(type: BanAll["type"], idempotencyKey: string): string {
   return `ban-all-${type.toLowerCase()}-${idempotencyKey}`
@@ -111,7 +117,7 @@ export function createBanAllFlow(
   audit?: BanAllFlow["data"]["audit"]
 ): BanAllFlow {
   const banType = banAll.type === "BAN" ? "ban" : "unban"
-  const targetId = typeof banAll.target === "number" ? banAll.target : banAll.target.id
+  const targetId = banAllTargetId(banAll.target)
   const parentJobId = idempotencyKey ? banAllFlowId(banAll.type, idempotencyKey) : undefined
   const parentOptions = parentJobId
     ? {

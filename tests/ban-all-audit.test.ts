@@ -6,6 +6,7 @@ const state = vi.hoisted(() => ({
   add: vi.fn(),
   audit: vi.fn(),
   getJob: vi.fn(),
+  getJobs: vi.fn(),
   getGroups: vi.fn(),
   workers: new Map<string, (job: unknown) => Promise<unknown>>(),
 }))
@@ -19,6 +20,7 @@ vi.mock("bullmq", () => ({
   Queue: class {
     on() {}
     getJob = state.getJob
+    getJobs = state.getJobs
     async getJobCountByTypes() {
       return 0
     }
@@ -47,6 +49,7 @@ const banAll: BanAll = {
 beforeEach(() => {
   vi.clearAllMocks()
   state.getJob.mockResolvedValue(null)
+  state.getJobs.mockResolvedValue([])
   state.getGroups.mockResolvedValue([{ telegramId: -1001, hide: false }])
   state.add.mockResolvedValue(undefined)
   state.audit.mockResolvedValue(undefined)
@@ -95,5 +98,38 @@ describe("ban-all enqueue audit recovery", () => {
       updateProgress: vi.fn(async () => undefined),
     })
     expect(state.audit.mock.calls[1]).toEqual(state.audit.mock.calls[0])
+  })
+})
+
+describe("ban-all on a target that already has a running flow", () => {
+  const MINUTE_MS = 60_000
+  const reporter = { id: 8, is_bot: false, first_name: "Second" }
+
+  /** A flow in the queue, started some minutes ago. */
+  const running = (type: BanAll["type"], minutesAgo: number, target: BanAll["target"] = 42) => ({
+    timestamp: Date.now() - minutesAgo * MINUTE_MS,
+    data: { banAll: { ...banAll, type, target }, messageId: minutesAgo },
+  })
+  const start = (type: BanAll["type"] = "BAN") =>
+    new BanAllQueue().initiateBanAll({ ...banAll, type, reporter }, 100, "idp_permission", "report-2")
+
+  it("reuses the running flow instead of banning twice", async () => {
+    const target = { id: 42, is_bot: false, first_name: "Spammer" }
+    state.getJobs.mockResolvedValue([running("BAN", 1, target)])
+
+    expect(await start()).toEqual({ alreadyExisted: true, messageId: 1 })
+    expect(state.add).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["the flow is about another user", [running("BAN", 1, 43)]],
+    ["the flow does the opposite", [running("UNBAN", 1)]],
+    ["the ban was followed by an unban", [running("BAN", 2), running("UNBAN", 1)]],
+    ["the flow is stuck", [running("BAN", 121)]],
+  ])("starts a new flow when %s", async (_case, flows) => {
+    state.getJobs.mockResolvedValue(flows)
+
+    expect(await start()).toEqual({ alreadyExisted: false, messageId: 100 })
+    expect(state.add).toHaveBeenCalledOnce()
   })
 })

@@ -45,7 +45,7 @@ const report = {
 } as Report
 
 /** Sends a report card and returns a function that presses its buttons. */
-async function sendReport({ editFails = false } = {}) {
+async function sendReport({ editFails = false, cardId = CARD_ID } = {}) {
   const keyboard = await reportMenu(report)
   const buttons = keyboard.inline_keyboard.flat()
   const answers: string[] = []
@@ -72,7 +72,7 @@ async function sendReport({ editFails = false } = {}) {
         chat_instance: "1",
         from: { id: 100 + updateId, is_bot: false, first_name: moderator },
         message: {
-          message_id: CARD_ID,
+          message_id: cardId,
           date: 1,
           chat: { id: -10099, type: "supergroup", title: "Management" },
           text: "Report",
@@ -109,6 +109,25 @@ describe("report menu", () => {
     await Promise.all([press("Ignore", "Ada"), press("BAN ALL", "Bob")])
 
     expect(mocks.banAll).not.toHaveBeenCalled()
+  })
+
+  it("does not overlap the actions of two reports about the same user", async () => {
+    const steps: string[] = []
+    mocks.ban.mockImplementation(async () => {
+      steps.push("ban started")
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      steps.push("ban finished")
+      return ok({ messagesDeleted: true })
+    })
+    mocks.banAll.mockImplementation(async () => {
+      steps.push("ban all started")
+      return { started: true, message: "started" }
+    })
+    const first = await sendReport({ cardId: 1 })
+    const second = await sendReport({ cardId: 2 })
+    await Promise.all([first.press("🚫 Ban", "Ada"), second.press("BAN ALL", "Bob")])
+
+    expect(steps).toEqual(["ban started", "ban finished", "ban all started"])
   })
 
   it("settles the report even if its card cannot be edited", async () => {

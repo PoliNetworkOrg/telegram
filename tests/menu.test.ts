@@ -23,12 +23,14 @@ import { getUpdateConcurrencyKeys } from "@/utils/bot-resilience"
 const onBan = vi.fn()
 const onIgnore = vi.fn()
 const onExpired = vi.fn()
-const createKeyboard = MenuGenerator.getInstance<Context>().create<string>(
+type Data = { target: number | null; note?: string }
+const createKeyboard = MenuGenerator.getInstance<Context>().create<Data>(
   "test-menu",
+  ({ target }) => target,
   [
     [
-      { text: "Ban", action: "ban", cb: onBan },
-      { text: "Ignore", action: "ignore", cb: onIgnore },
+      { text: "Ban", cb: onBan },
+      { text: "Ignore", cb: onIgnore },
     ],
   ],
   onExpired
@@ -90,7 +92,7 @@ beforeEach(() => {
   vi.resetAllMocks()
   redis.entries.clear()
   redis.ready = true
-  onBan.mockResolvedValue({ feedback: "Done", newData: "updated" })
+  onBan.mockResolvedValue({ feedback: "Done", newData: { target: 1, note: "updated" } })
   onIgnore.mockResolvedValue({ feedback: "Ignored", deleteData: true })
   onExpired.mockResolvedValue(null)
 })
@@ -98,16 +100,16 @@ beforeEach(() => {
 describe("menu outcomes", () => {
   it("keeps the outcome and the buttons of a press whose query expired meanwhile", async () => {
     const { press, calls } = createBot({ queryExpired: true })
-    await press(await createKeyboard("data"), BAN)
+    await press(await createKeyboard({ target: 1 }), BAN)
 
     expect(calls).toEqual([["answerCallbackQuery", "Done"]])
     expect(onExpired).not.toHaveBeenCalled()
-    expect([...redis.entries.values()]).toEqual(["updated"])
+    expect([...redis.entries.values()]).toEqual([{ target: 1, note: "updated" }])
   })
 
   it("removes the buttons when their data is gone, even if the query expired too", async () => {
     const { press, calls } = createBot({ queryExpired: true })
-    const keyboard = await createKeyboard("data")
+    const keyboard = await createKeyboard({ target: 1 })
     redis.entries.clear()
     await press(keyboard, BAN)
 
@@ -117,13 +119,13 @@ describe("menu outcomes", () => {
 
   it("rolls back an action that throws, so that it can be pressed again", async () => {
     const { press, calls } = createBot()
-    const keyboard = await createKeyboard("data")
+    const keyboard = await createKeyboard({ target: 1 })
     const failure = new Error("backend down")
     onBan.mockRejectedValueOnce(failure)
 
     await press(keyboard, BAN)
     expect(calls).toEqual([["answerCallbackQuery", "⁉️ Something went wrong, try again"]])
-    expect([...redis.entries.values()]).toEqual(["data"])
+    expect([...redis.entries.values()]).toEqual([{ target: 1 }])
     expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ err: failure }), expect.any(String))
 
     await press(keyboard, BAN)
@@ -132,7 +134,7 @@ describe("menu outcomes", () => {
 
   it("keeps the buttons while Redis is down, as their data may still be there", async () => {
     const { press, calls } = createBot()
-    const keyboard = await createKeyboard("data")
+    const keyboard = await createKeyboard({ target: 1 })
     redis.ready = false
 
     await press(keyboard, BAN)
@@ -148,7 +150,7 @@ describe("simultaneous presses", () => {
   it("runs an action once when two moderators press the same button", async () => {
     const { press, calls } = createBot()
     trackOverlap(onBan)
-    const keyboard = await createKeyboard("data")
+    const keyboard = await createKeyboard({ target: 1 })
     await Promise.all([press(keyboard, BAN), press(keyboard, BAN)])
 
     expect(onBan).toHaveBeenCalledOnce()
@@ -161,30 +163,40 @@ describe("simultaneous presses", () => {
 
   it("lets only the first of two different buttons act on the same message", async () => {
     const { press } = createBot()
-    const keyboard = await createKeyboard("data")
+    const keyboard = await createKeyboard({ target: 1 })
     await Promise.all([press(keyboard, IGNORE), press(keyboard, BAN)])
 
     expect(onIgnore).toHaveBeenCalledOnce()
     expect(onBan).not.toHaveBeenCalled()
   })
 
-  it("runs the same type of action one at a time across messages", async () => {
+  it("never overlaps two actions on the same target, even different ones on different messages", async () => {
     const { press } = createBot()
-    const running = trackOverlap(onBan)
-    const keyboards = await Promise.all(["a", "b", "c"].map(createKeyboard))
-    await Promise.all(keyboards.map((keyboard, index) => press(keyboard, BAN, index)))
+    const running = trackOverlap(onBan, onIgnore)
+    const [first, second, third] = await Promise.all([1, 1, 1].map((target) => createKeyboard({ target })))
+    await Promise.all([press(first, BAN, 1), press(second, IGNORE, 2), press(third, BAN, 3)])
 
-    expect(onBan).toHaveBeenCalledTimes(3)
-    expect(onBan.mock.calls.map(([{ data }]) => data)).toEqual(["a", "b", "c"])
+    expect(onBan).toHaveBeenCalledTimes(2)
+    expect(onIgnore).toHaveBeenCalledOnce()
     expect(running.max).toBe(1)
   })
 
-  it("does not make different types of action wait for each other", async () => {
+  it("does not make actions on different targets wait for each other", async () => {
     const { press } = createBot()
-    const running = trackOverlap(onBan, onIgnore)
-    const [first, second] = await Promise.all(["a", "b"].map(createKeyboard))
-    await Promise.all([press(first, BAN, 1), press(second, IGNORE, 2)])
+    const running = trackOverlap(onBan)
+    const [first, second] = await Promise.all([1, 2].map((target) => createKeyboard({ target })))
+    await Promise.all([press(first, BAN, 1), press(second, BAN, 2)])
 
+    expect(running.max).toBe(2)
+  })
+
+  it("still runs a button whose target is unknown, without holding the others", async () => {
+    const { press } = createBot()
+    const running = trackOverlap(onBan)
+    const [first, second] = await Promise.all([null, null].map((target) => createKeyboard({ target })))
+    await Promise.all([press(first, BAN, 1), press(second, BAN, 2)])
+
+    expect(onBan).toHaveBeenCalledTimes(2)
     expect(running.max).toBe(2)
   })
 })

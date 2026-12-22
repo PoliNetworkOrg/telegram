@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { type ConnectionOptions, FlowProducer, type Job, Queue, Worker } from "bullmq"
+import { type ConnectionOptions, FlowProducer, type Job, type JobType, Queue, Worker } from "bullmq"
 import { serviceBackend } from "@/backend"
 import { env } from "@/env"
 import { Module } from "@/lib/modules"
@@ -17,6 +17,7 @@ import {
   type BanAllFlow,
   type BanFlow,
   banAllFlowId,
+  banAllTargetId,
   BAN_ALL_QUEUE_CONFIG as CONFIG,
   createBanAllFlow,
 } from "./ban-all-flow"
@@ -37,6 +38,8 @@ type JobForFlow<J extends { name: string; data?: unknown }> = J extends {
 type BanJob = JobForFlow<BanFlow>
 /** Job type for a ban all job, only executed when all child jobs are completed (every ban executed) */
 type BanAllJob = JobForFlow<BanAllFlow>
+
+const UNFINISHED_JOB_STATES: JobType[] = ["waiting-children", "waiting", "prioritized", "delayed", "active", "paused"]
 
 // redis connection options
 const connection: ConnectionOptions = {
@@ -89,7 +92,7 @@ export class BanAllQueue extends Module<ModuleShared> {
       const state = await this.getProgress(job)
       await job.updateProgress(state)
       logger.info(
-        `[BanAllQueue] Finished executing ${job.name} job for target ${typeof job.data.banAll.target === "number" ? job.data.banAll.target : job.data.banAll.target.id} in ${state.successCount} chats (failed: ${state.failedCount})`
+        `[BanAllQueue] Finished executing ${job.name} job for target ${banAllTargetId(job.data.banAll.target)} in ${state.successCount} chats (failed: ${state.failedCount})`
       )
     },
     { connection, autorun: false }
@@ -115,12 +118,12 @@ export class BanAllQueue extends Module<ModuleShared> {
 
   private enqueueBanAll = serialize(
     async (banAll: BanAll, messageId: number, basis: AuditBasis, idempotencyKey?: string) => {
-      if (idempotencyKey) {
-        const existing = await this.orchestrateQueue.getJob(banAllFlowId(banAll.type, idempotencyKey))
-        if (existing) {
-          await this.auditFlow(existing.data)
-          return { alreadyExisted: true, messageId: existing.data.messageId }
-        }
+      const existing =
+        (idempotencyKey && (await this.orchestrateQueue.getJob(banAllFlowId(banAll.type, idempotencyKey)))) ||
+        (await this.findRunning(banAll))
+      if (existing) {
+        await this.auditFlow(existing.data)
+        return { alreadyExisted: true, messageId: existing.data.messageId }
       }
 
       const allGroups = await serviceBackend.tg.groups.getAll.query()
@@ -152,13 +155,29 @@ export class BanAllQueue extends Module<ModuleShared> {
     return await this.enqueueBanAll(banAll, messageId, basis, idempotencyKey)
   }
 
+  /**
+   * The flow already doing the same thing to the same target, if any. Only the latest flow of the target counts: a
+   * ban followed by an unban must not stop a new ban.
+   */
+  private async findRunning({ type, target }: BanAll): Promise<BanAllJob | undefined> {
+    const oldestTimestamp = Date.now() - CONFIG.MAX_REUSABLE_FLOW_AGE_MS
+    const unfinished: BanAllJob[] = await this.orchestrateQueue.getJobs(UNFINISHED_JOB_STATES)
+    const latest = unfinished
+      .filter(
+        (job) => job.timestamp >= oldestTimestamp && banAllTargetId(job.data.banAll.target) === banAllTargetId(target)
+      )
+      .sort((a, b) => b.timestamp - a.timestamp)
+      .at(0)
+    return latest?.data.banAll.type === type ? latest : undefined
+  }
+
   private async auditFlow(data: BanAllFlow["data"]): Promise<void> {
     if (!data.audit) return // Jobs from the preceding bot release already wrote their audit.
     const { banAll, audit } = data
     await modules.get("audit").record(
       {
         type: banAll.type === "BAN" ? "ban_all" : "unban_all",
-        targetId: typeof banAll.target === "number" ? banAll.target : banAll.target.id,
+        targetId: banAllTargetId(banAll.target),
         groupId: null,
         until: null,
         reason: banAll.reason,
