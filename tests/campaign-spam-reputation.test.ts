@@ -405,6 +405,20 @@ describe("campaign reputation", () => {
     })
   })
 
+  it("groups attempts for as long as their review can be decided", async () => {
+    const actor = { id: 7, firstName: "Repeated Sender" }
+    const open = { cardMessageId: 55, attempts: 1, firstAttemptAt: now }
+    await reputation.runActorOperation(actor, async (mutations) => {
+      await mutations.markCurrentReview(-1001, "review-1")
+      await mutations.recordOpenReview(-1001, open)
+    })
+    now += (CAMPAIGN_REVIEW_RETENTION_SECONDS - 60) * 1000
+    await reputation.runActorOperation(actor, async (mutations) => {
+      expect(await mutations.isCurrentReview(-1001, "review-1")).toBe(true)
+      expect(await mutations.openReview(-1001)).toEqual(open)
+    })
+  })
+
   it("counts instant replies only within the freshness window", async () => {
     expect(await reputation.recordInstantReply(7, -1001, 1)).toBe(1)
     expect(await reputation.recordInstantReply(7, -1001, 1)).toBe(1)

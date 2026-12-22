@@ -91,6 +91,14 @@ describe("campaign review card", () => {
     expect(resolved.text.length).toBeLessThanOrEqual(4096)
   })
 
+  it("does not list an endless word as a handle", () => {
+    const { text } = campaignSpamReviewCard(review(["han_with_mention"]), {
+      message: message(`收米 @${"a".repeat(4000)}`),
+    })
+    expect(text.length).toBeLessThan(1500)
+    expect(text).toContain("• Chinese text that sends readers to another account\n")
+  })
+
   it("shows both versions of an edited message", () => {
     const { text } = campaignSpamReviewCard(review(["edited_into_spam"]), {
       message: { ...message("Guadagna subito"), edit: { originalText: "Buonasera", secondsAfterPost: 60 } },

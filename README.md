@@ -46,13 +46,17 @@ High-precision lures such as `收米`, `日入`, `上车吃肉`, `洗资`, `聘�
 Han-script message without requiring an `@mention`. Broad terms such as `米`, `学籍`, or `群演` do not match alone.
 `src/middlewares/campaign-spam/lexicon.ts` groups the known slang by topic (money mules, paid group members, cheap
 iPhones, gambling, and so on) and includes the homophones that spammers use to dodge filters, such as `进裙` for `进群`.
-A strong phrase is enough on its own; weak ones, which students also write, count only in combination. The matched
-topics are what moderators read under "What it says", so give every new topic a plain description in `review-card.ts`.
+A strong phrase is enough on its own, even for an established member, so it must have no ordinary use. Weak ones, which
+students also write, count only next to another topic and a promise of earnings. Before adding a strong phrase, look for
+ordinary words that contain the same characters (`清洗资料` contains `洗资`) and add them to the negative tests. The
+matched topics are what moderators read under "What it says", so give every new topic a plain description in
+`review-card.ts`.
 
 These signals work in any language:
 
 - Disguises: messages that are only an amount with letters for zeros (`9Ooo+`), and words hidden with invisible or
-  lookalike characters. Words spelled with custom emoji need a new or otherwise suspicious sender.
+  lookalike characters. Words spelled with custom emoji, and a few words that mix Latin and Cyrillic letters, need a new
+  or otherwise suspicious sender.
 - Edits: a message replaced by an advertisement after posting. The guard compares the edit with the stored original;
   fixing a typo or adding a link to the same text does not match.
 - Automatic replies: a new member who answers people at least twice with 20 or more characters within three seconds.
@@ -68,7 +72,7 @@ Examples:
 - Match and BanAll: the same normalized campaign signature from 4 authors in 2 chats over 4 hours.
 - Do not match: `大家好，我是交换生，请问今天的课程在哪个教室？`.
 - Do not match: an established member sharing a contact named `王小明`.
-- Do not match: `有没有兼职推荐？想周末打工`.
+- Do not match: `有没有兼职推荐？想周末打工`, `验证码是六位数`, or `有人收米兰理工的教材吗`.
 
 Reputation is learned from confirmed campaigns and moderator decisions. The join gate also checks each applicant's
 existing BanAll and UnbanAll audit history, so previously banned targets work immediately.
@@ -82,9 +86,9 @@ its author are added to the card.
 The first quarantine mutes the account for ten minutes. If the account offends again in the same chat while its review
 is undecided, it is muted for one day and a new card, with the attempt count, replaces the previous one.
 
-Confirming trains the signature, account, and display-name reputation. A signature is learned only when the message has
-a lure, a contact card, or at least six Han characters, so confirming a bot that wrote `ciao` never bans other people who
-write it. Releasing removes learned reputation and restores permissions.
+Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
+message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also ban
+whoever writes `每天5`. Releasing removes learned reputation and restores permissions.
 Unrelated BanAll, unban, and unmute actions do not alter campaign reputation. Retained evidence includes hashes for
 button URLs and domains, mention targets, and inline-bot usernames. Telemetry records the classifier version, actual
 join outcomes, first-post catches, and campaign review feedback.

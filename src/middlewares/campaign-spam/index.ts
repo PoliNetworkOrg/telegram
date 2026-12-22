@@ -9,7 +9,6 @@ import { measureForkDuration, type TelemetryContextFlavor, TrackedMiddleware } f
 import { RestrictPermissions, stripChatId } from "@/utils/chat"
 import { duration } from "@/utils/duration"
 import { getText } from "@/utils/messages"
-import { isTooOldToDelete } from "@/utils/telegram-restriction"
 import { throttle } from "@/utils/throttle"
 import type { Context } from "@/utils/types"
 import { inspectMessageTrust } from "../message-trust"
@@ -29,6 +28,7 @@ import {
   isCampaignProfileName,
   isLearnableCampaignSignature,
 } from "./classifier"
+import { countEmoji } from "./disguise"
 import { campaignMessageInput } from "./message-input"
 import {
   CAMPAIGN_REVIEW_RETENTION_SECONDS,
@@ -223,7 +223,11 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     const originalSignals =
       originalText === null
         ? null
-        : extractCampaignSignals({ text: originalText }, campaignSpamConfig.fingerprintSecret)
+        : extractCampaignSignals(
+            // Only the text is stored: without this, every emoji already there would look added by the edit.
+            { text: originalText, customEmojiCount: countEmoji(originalText) },
+            campaignSpamConfig.fingerprintSecret
+          )
     return {
       editedIntoSpam:
         originalText !== null &&
@@ -460,9 +464,9 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
               ),
               topics: signals.topics,
               sentAt: ctx.msg.date * 1000,
-              undeletedUrl: isTooOldToDelete(ctx.msg)
-                ? `https://t.me/c/${stripChatId(ctx.chatId)}/${ctx.msg.message_id}`
-                : undefined,
+              undeletedUrl: result.value.messagesDeleted
+                ? undefined
+                : `https://t.me/c/${stripChatId(ctx.chatId)}/${ctx.msg.message_id}`,
               edit,
             },
             attempts,

@@ -108,9 +108,9 @@ beforeEach(() => {
   vi.mocked(campaignSpamReputation.pendingState).mockResolvedValue(null)
   vi.mocked(Moderation.mute).mockImplementation(async () => {
     calls.push("mute")
-    return ok()
+    return ok({ messagesDeleted: true })
   })
-  vi.mocked(Moderation.ban).mockResolvedValue(ok())
+  vi.mocked(Moderation.ban).mockResolvedValue(ok({ messagesDeleted: true }))
 })
 
 describe("campaign quarantine", () => {
@@ -169,12 +169,29 @@ describe("campaign quarantine", () => {
     expect(lastCard()).toContain(text)
   })
 
-  it("asks for a manual deletion when the edited message is older than 48 hours", async () => {
-    storedMessage.mockResolvedValue({ message: "大家好" })
-    await receive({
-      edited_message: { text: "来收米 @some_handle", date: nowSeconds() - 3 * 86_400, edit_date: nowSeconds() },
-    })
+  it("asks for a manual deletion whenever Telegram did not confirm it", async () => {
+    vi.mocked(Moderation.mute).mockResolvedValue(ok({ messagesDeleted: false }))
+    await receive({ message: { text: "来收米 @some_handle" } })
     expect(lastCard()).toContain("delete it by hand")
+    expect(lastCard()).not.toContain("the message is deleted")
+  })
+
+  it("does not take emoji that were already there for an edit", async () => {
+    const wall = "🔤".repeat(20)
+    const entities = Array.from({ length: 20 }, (_, index) => ({
+      type: "custom_emoji",
+      offset: index * 2,
+      length: 2,
+      custom_emoji_id: "1",
+    }))
+    storedMessage.mockResolvedValue({ message: `${wall} ciao` })
+    await receive({ edited_message: { text: `${wall} ciaoo`, entities, edit_date: nowSeconds() } })
+    expect(storedMessage).toHaveBeenCalled()
+    expect(calls).toEqual([])
+
+    storedMessage.mockResolvedValue({ message: "ciao" })
+    await receive({ edited_message: { text: wall, entities, edit_date: nowSeconds() } })
+    expect(calls).toContain("mute")
   })
 
   it("looks up the original only for edits that could matter", async () => {
@@ -207,7 +224,7 @@ describe("campaign quarantine", () => {
     expect(mutations.recordConfirmed).not.toHaveBeenCalled()
     expect(mutations.recordDeniedActor).toHaveBeenCalledOnce()
 
-    await receive({ message: { text: "来收米" } })
+    await receive({ message: { text: "想淦演员快点联系 @some_handle" } })
     expect(mutations.recordConfirmed).toHaveBeenCalledOnce()
   })
 })

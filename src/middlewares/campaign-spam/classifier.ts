@@ -15,11 +15,11 @@ const NUMERIC_COMPONENTS_PATTERN = new RegExp(`[\\p{N}${CHINESE_NUMERALS}]+`, "g
 const ASCII_LETTER_PATTERN = /[a-z]/u
 const SPACE_PATTERN = /\s+/g
 const CAMPAIGN_LURE_PATTERN =
-  /(?:收米|上车吃肉|日入|洗资|聘群演|招群演|开房同住|查人查档|天眼查|网逃案件|#分钟#单|注册(?:即)?送|小额收|招兼职|招日结)/u
+  /(?:收米(?![兰其色白])|上车吃肉|(?<![今昨明生节])日入(?![夜场])|(?<!清)洗资|聘群演|招群演|开房同住|查人查档|网逃案件|#分钟#单|注册(?:即)?送|小额收(?!费)|招兼职|招日结)/u
 const CURRENCY_MARKER_PATTERN = /[🧧💰💵💸🤑]/u
 const NUMERIC_OFFER_PATTERN = /#\s*(?:\+|[ku])/u
 
-/** Shorter signatures without a lure are ordinary phrases (`你好 @someone`) that must never be learned. */
+/** Shorter signatures can be ordinary phrases (`你好 @someone`, `每天100`) and must never be learned. */
 const MIN_LEARNABLE_HAN_CHARACTERS = 6
 
 export const CAMPAIGN_SPAM_MODEL_VERSION = "deterministic-v3"
@@ -333,12 +333,12 @@ export function isCampaignCandidate(signals: CampaignMessageSignals): boolean {
 
 /**
  * Tells whether confirming this message may teach its signature to the network. A learned signature bans
- * everyone who sends the same text, so short, generic, or non-campaign messages only count against the account.
+ * everyone who sends the same text, and signatures ignore the value of numbers (`每天100` equals `每天5`), so
+ * short, generic, or non-campaign messages only count against the account.
  */
 export function isLearnableCampaignSignature(signals: CampaignMessageSignals): boolean {
   if (!isCampaignCandidate(signals)) return false
-  const hanCharacters = signals.normalizedText.match(HAN_CHARACTERS_PATTERN)?.length ?? 0
-  return signals.hasCampaignLure || signals.hasContactCard || hanCharacters >= MIN_LEARNABLE_HAN_CHARACTERS
+  return (signals.normalizedText.match(HAN_CHARACTERS_PATTERN)?.length ?? 0) >= MIN_LEARNABLE_HAN_CHARACTERS
 }
 
 /**
@@ -352,12 +352,13 @@ export function isDistinctiveProfileName(firstName: string, lastName?: string): 
 }
 
 /**
- * Tells whether the display name itself carries a campaign advertisement. Phrases that are too common to flag
- * in a message (`600 a day`, `free? text me`) have no reason to be somebody's name.
+ * Tells whether the display name itself carries a campaign advertisement. A message needs more, but nobody is
+ * called `600 a day`. One harmless topic is not enough: `李直播` (Li Livestream) may just stream.
  */
 export function isCampaignProfileName(firstName: string, lastName?: string): boolean {
   const name = `${firstName} ${lastName ?? ""}`
-  return hasCampaignLure(name) || matchCampaignTopics(name).topics.length > 0
+  const { topics, promisesEarnings } = matchCampaignTopics(name)
+  return hasCampaignLure(name) || topics.length >= 2 || (topics.length === 1 && promisesEarnings)
 }
 
 /** Flags profiles for review only when several current campaign markers appear together. */

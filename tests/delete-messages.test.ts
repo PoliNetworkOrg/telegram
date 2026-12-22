@@ -15,12 +15,19 @@ vi.mock("@/logger", () => ({
 }))
 vi.mock("@/modules", () => ({
   modules: {
-    get: () => ({ preDelete: dependencies.preDelete, groupId: -100999 }),
-    shared: { api: { deleteMessages: dependencies.deleteMessages } },
+    get: () => ({ preDelete: dependencies.preDelete, groupId: -100999, moderationAction: vi.fn(), record: vi.fn() }),
+    shared: {
+      api: {
+        deleteMessages: dependencies.deleteMessages,
+        getChatMember: async () => ({ status: "member" }),
+        restrictChatMember: async () => true,
+      },
+      botInfo: { id: 7 },
+    },
   },
 }))
 
-import { Moderation } from "@/modules/moderation"
+import { automaticModerator, Moderation } from "@/modules/moderation"
 
 const HOUR = 60 * 60
 const executor: User = { id: 1, is_bot: false, first_name: "Admin" }
@@ -76,5 +83,23 @@ describe("Moderation.deleteMessages", () => {
     )
     // the log messages forwarded by preDelete are cleaned up
     expect(dependencies.deleteMessages).toHaveBeenLastCalledWith(-100999, [500])
+  })
+
+  it("tells whoever mutes an account whether its message is really gone", async () => {
+    const mute = (sent: Message) =>
+      Moderation.mute(
+        { id: 42, is_bot: false, first_name: "Member" },
+        { id: -1001, type: "supergroup", title: "Group" },
+        automaticModerator(executor),
+        null,
+        [sent],
+        "test"
+      )
+    dependencies.deleteMessages.mockResolvedValue(true)
+    expect((await mute(message(10, HOUR))).unwrapOr(null)).toEqual({ messagesDeleted: true })
+    expect((await mute(message(10, 49 * HOUR))).unwrapOr(null)).toEqual({ messagesDeleted: false })
+
+    dependencies.deleteMessages.mockRejectedValueOnce(new Error("400: Bad Request"))
+    expect((await mute(message(10, HOUR))).unwrapOr(null)).toEqual({ messagesDeleted: false })
   })
 })

@@ -8,7 +8,6 @@ import { MessageUserStorage } from "@/middlewares/message-user-storage"
 import { groupMessagesByChat, RestrictPermissions } from "@/utils/chat"
 import { type Duration, duration } from "@/utils/duration"
 import { fmt, fmtUser } from "@/utils/format"
-import { isTooOldToDelete } from "@/utils/telegram-restriction"
 import { modules } from ".."
 import type { AuditType } from "../audit"
 import type {
@@ -16,9 +15,14 @@ import type {
   ModerationAction,
   ModerationError,
   ModerationErrorCode,
+  ModerationOutcome,
   Moderator,
   PreDeleteResult,
 } from "./types"
+
+// Telegram does not allow bots to delete messages older than 48 hours, even as admins:
+// https://core.telegram.org/bots/api#deletemessage
+const DELETE_MAX_AGE_S = 48 * 60 * 60
 
 /** A person moderating through a command or menu that `decision` allowed. */
 export function moderatorFor(user: User, decision: Decision): Moderator {
@@ -281,11 +285,12 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
   ): Promise<Result<PreDeleteResult | null, DeleteMessagesError>> {
     if (messages.length === 0) return ok(null)
 
-    const deletable = messages.filter((m) => !isTooOldToDelete(m))
+    const minDate = Date.now() / 1000 - DELETE_MAX_AGE_S
+    const deletable = messages.filter((m) => m.date > minDate)
     if (deletable.length < messages.length) {
       logger.warn(
         {
-          tooOldMessages: messages.filter(isTooOldToDelete).map((m) => [m.chat.id, m.message_id]),
+          tooOldMessages: messages.filter((m) => m.date <= minDate).map((m) => [m.chat.id, m.message_id]),
           executor,
         },
         "[Moderation:deleteMessages] skipping message(s) older than 48h, bots cannot delete them"
@@ -335,7 +340,10 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     return ok(preRes)
   }
 
-  private async moderate(p: ModerationAction, messagesToDelete?: Message[]): Promise<Result<void, ModerationError>> {
+  private async moderate(
+    p: ModerationAction,
+    messagesToDelete?: Message[]
+  ): Promise<Result<ModerationOutcome, ModerationError>> {
     const check = await this.checkTargetValid(p)
     if (check.isErr()) return err(this.getModerationError(p, check.error))
 
@@ -351,8 +359,9 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     const performOk = await this.perform(p)
     if (!performOk) return err(this.getModerationError(p, "PERFORM_ERROR")) // TODO: make the perform output a Result
 
-    await this.post(p, preDeleteRes.unwrapOr(null))
-    return ok()
+    const deleted = preDeleteRes.unwrapOr(null)
+    await this.post(p, deleted)
+    return ok({ messagesDeleted: deleted !== null })
   }
 
   public async ban(
@@ -362,7 +371,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     duration: Duration | null,
     messagesToDelete?: Message[],
     reason?: string
-  ): Promise<Result<void, ModerationError>> {
+  ): Promise<Result<ModerationOutcome, ModerationError>> {
     return await this.moderate(
       {
         action: "BAN",
@@ -377,7 +386,11 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     )
   }
 
-  public async unban(target: User, chat: Chat, moderator: Moderator): Promise<Result<void, ModerationError>> {
+  public async unban(
+    target: User,
+    chat: Chat,
+    moderator: Moderator
+  ): Promise<Result<ModerationOutcome, ModerationError>> {
     return await this.moderate({ action: "UNBAN", from: moderator.user, basis: moderator.basis, target, chat })
   }
 
@@ -388,7 +401,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     duration: Duration | null,
     messagesToDelete?: Message[],
     reason?: string
-  ): Promise<Result<void, ModerationError>> {
+  ): Promise<Result<ModerationOutcome, ModerationError>> {
     return await this.moderate(
       {
         action: "MUTE",
@@ -403,7 +416,11 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     )
   }
 
-  public async unmute(target: User, chat: Chat, moderator: Moderator): Promise<Result<void, ModerationError>> {
+  public async unmute(
+    target: User,
+    chat: Chat,
+    moderator: Moderator
+  ): Promise<Result<ModerationOutcome, ModerationError>> {
     return await this.moderate({ action: "UNMUTE", from: moderator.user, basis: moderator.basis, target, chat })
   }
 
@@ -413,7 +430,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     moderator: Moderator,
     messagesToDelete?: Message[],
     reason?: string
-  ): Promise<Result<void, ModerationError>> {
+  ): Promise<Result<ModerationOutcome, ModerationError>> {
     return await this.moderate(
       { action: "KICK", from: moderator.user, basis: moderator.basis, target, chat, reason },
       messagesToDelete
@@ -424,7 +441,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     target: User,
     messagesToDelete: Message[],
     duration: Duration
-  ): Promise<Result<void, ModerationError>> {
+  ): Promise<Result<ModerationOutcome, ModerationError>> {
     if (messagesToDelete.length === 0)
       throw new Error("[Moderation:multiChatSpam] passed an empty messagesToDelete array")
 

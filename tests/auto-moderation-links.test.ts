@@ -77,7 +77,7 @@ async function run(ctx: TelemetryContextFlavor<Context>) {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  vi.mocked(Moderation.mute).mockResolvedValue(ok())
+  vi.mocked(Moderation.mute).mockResolvedValue(ok({ messagesDeleted: true }))
 })
 
 describe("auto-moderation link handler", () => {

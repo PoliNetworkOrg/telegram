@@ -21,6 +21,9 @@ describe("campaign lexicon", () => {
     ["·一·臺·搞·3·K", "cheap_phones"],
     ["h最.新·18·水.·果·僅·.需·五·千·多t", "cheap_phones"],
     ["白资换赌姿，无套路 @some_handle", "gambling"],
+    ["演员来六竡壹天", "paid_groups"],
+    ["徕收歀一天9Qoo", "money_mule"],
+    ["·線·下·可·查·正·品·保·真", "cheap_phones"],
     ["开飞机会员", "accounts"],
     ["抖音代刷 一天9千", "live_gifts"],
     ["梅事干，点我主页瞧瞧或私", "profile_lure"],
@@ -51,11 +54,46 @@ describe("campaign lexicon", () => {
     "今天直播间的讲座链接在哪",
     "拼车去奥特莱斯，一个人二十欧",
     "这些机器人天天发广告，好烦",
+    // Phrases that contain campaign slang, or the same characters by coincidence.
+    "验证码是六位数",
+    "学校账号需要实名认证吗",
+    "小白也能学会python吗",
+    "信用卡的cvv在哪",
+    "天眼查可以查公司",
+    "你们帮忙收钱吗",
+    "想加群 有兼职吗",
+    "有人收米兰理工的教材吗",
+    "竞争米兰理工的名额好难",
+    "反洗钱课程难吗",
+    "数据清洗资料分享",
+    "房东来收钱了",
+    "可以扫码收款吗",
+    "学费收款日期是哪天",
+    "位移分析怎么做",
+    "拿码来取快递",
+    "加群手机号要填吗",
+    "进群演示一下吧",
+    "托福备考群托管作业吗",
+    "今日入手两百的鞋",
+    "停车一天两百",
+    "每天跑5k，有人一起吗",
+    "轻松突破瓶颈期",
+    "每天一章，加群一起复习",
+    "全新正品保真，支持验货",
+    "空白资料在哪下载",
+    "上下分别是什么意思",
+    "坐飞机会员有行李额吗",
+    "一枚活泼的新生，求加群",
+    "没事的话来加群聊天",
   ])("does not treat ordinary student conversation as a lure: %s", (text) => {
     expect(matchCampaignTopics(text).isLure).toBe(false)
   })
 
   it("ignores text without Han characters", () => {
-    expect(matchCampaignTopics("17 pro max, only 4k, cvv")).toEqual({ topics: [], isLure: false })
+    expect(matchCampaignTopics("17 pro max, only 4k, cvv")).toEqual({
+      topics: [],
+      isLure: false,
+      promisesEarnings: false,
+    })
   })
 })

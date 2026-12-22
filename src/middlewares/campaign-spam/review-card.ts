@@ -8,12 +8,13 @@ import type { CampaignSpamReviewDraft } from "./review-payload"
 /** Together these keep the longest possible card, decision included, within Telegram's 4096 characters. */
 const MAX_MESSAGE_CHARACTERS = 500
 const MAX_ORIGINAL_CHARACTERS = 200
-const MAX_LINK_CHARACTERS = 80
+const MAX_LINK_CHARACTERS = 60
 const LONG_QUOTE_CHARACTERS = 300
 const MAX_LISTED_ITEMS = 5
 /** Percent-encoding can take twelve characters each, and Telegram rejects very long button URLs. */
 const MAX_TRANSLATED_CHARACTERS = 120
-const HANDLE_PATTERN = /@\w{3,}/gu
+/** Telegram handles have at most 32 characters; longer runs are not handles and would overflow the card. */
+const HANDLE_PATTERN = /@\w{3,32}(?!\w)/gu
 const NON_LATIN_LETTER_PATTERN = /(?!\p{Script=Latin})\p{L}/u
 
 /** What the guard observed; shown to moderators once and never stored with the review state. */
@@ -24,7 +25,7 @@ export type CampaignReviewEvidence = {
     hiddenLinks: string[]
     topics: CampaignTopic[]
     sentAt: number
-    /** Set when the bot could not delete the message, so a moderator has to. */
+    /** Set unless Telegram confirmed the deletion, so that a moderator can check and delete it. */
     undeletedUrl?: string
     edit?: { originalText: string | null; secondsAfterPost: number }
   }
@@ -172,6 +173,8 @@ function describeReason(
       return "Points to an account already known for spam"
     case "known_via_bot":
       return "Sent through a bot already known for spam"
+    case "mixed_alphabets":
+      return "Mixes Latin and Cyrillic lookalike letters inside words, which can also be a typing slip"
     case "obfuscated_amount":
       return "The whole message is an amount of money with letters in place of zeros"
     case "obfuscated_text":
@@ -231,7 +234,7 @@ function formatStatus({ message, mutedUntil }: CampaignReviewEvidence): Formatte
   if (!message.undeletedUrl) return [fmt`🔒 ${bold("Now:")} the message is deleted and ${mute}.`]
   return [
     fmt`🔒 ${bold("Now:")} ${mute}.`,
-    fmt`⚠️ The message is still there: bots cannot delete messages older than 48 hours. ${link("Open it", message.undeletedUrl)} and delete it by hand.`,
+    fmt`⚠️ The bot could not delete the message; bots never can after 48 hours. ${link("Open it", message.undeletedUrl)} and, if it is still there, delete it by hand.`,
   ]
 }
 

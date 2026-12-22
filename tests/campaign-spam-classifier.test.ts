@@ -206,6 +206,17 @@ describe("campaign spam classifier", () => {
     })
   })
 
+  it("does not mute an established member for a keyboard-layout slip", () => {
+    const slip = extractCampaignSignals({ text: "хочу cделать пpоект" })
+    expect(classifyCampaignMessage(slip, EMPTY_CAMPAIGN_REPUTATION).decision).toBe("allow")
+    expect(classifyCampaignMessage(slip, { ...EMPTY_CAMPAIGN_REPUTATION, freshUser: true })).toEqual({
+      decision: "quarantine",
+      reasons: ["mixed_alphabets", "fresh_user"],
+    })
+    const deliberate = extractCampaignSignals({ text: "hеllo frіends, sоme of yоu mаy аlready knоw us" })
+    expect(classifyCampaignMessage(deliberate, EMPTY_CAMPAIGN_REPUTATION).reasons).toEqual(["obfuscated_text"])
+  })
+
   it("quarantines bot-like behavior but not an advertising name alone", () => {
     const signals = extractCampaignSignals({ text: "Buonasera a tutti" })
     const classify = (context: Parameters<typeof classifyCampaignMessage>[2]) =>
@@ -225,7 +236,9 @@ describe("campaign spam classifier", () => {
     for (const text of ["ciao", "9Ooo+", "Buonasera a tutti", "你好 @some_handle", "大家好，我是交换生"]) {
       expect(isLearnable(text)).toBe(false)
     }
-    expect(isLearnable("来收米")).toBe(true)
+    // Numbers are not part of the signature, so this one would also ban whoever writes `日入5`.
+    expect(isLearnable("日入100")).toBe(false)
+    expect(isLearnable("来收米")).toBe(false)
     expect(isLearnable("想淦演员快点联系 @some_handle")).toBe(true)
   })
 
@@ -239,7 +252,7 @@ describe("campaign spam classifier", () => {
     for (const name of ["收益四位数", "唔活诗我", "玖Oo壹天", "著页🈶京喜", "TG号/飞机号/飞机会员"]) {
       expect(isCampaignProfileName(name)).toBe(true)
     }
-    for (const name of ["王小明", "清风明月", "微光", "Marco Rossi", "9Ooo"]) {
+    for (const name of ["王小明", "清风明月", "微光", "Marco Rossi", "9Ooo", "李直播", "伍佰"]) {
       expect(isCampaignProfileName(name)).toBe(false)
     }
   })

@@ -3,6 +3,8 @@ import type { CampaignMessageSignals } from "./classifier"
 const HAN_CHARACTER_PATTERN = /\p{Script=Han}/gu
 const WORD_PATTERN = /[\p{L}\p{N}]{2,}/gu
 const PLAIN_LINK_PATTERN = /(?:https?:\/\/|www\.|t\.me\/)\S/iu
+const CONTACT_ROUTE_PATTERN = /@\w+|(?:https?:\/\/|www\.|t\.me\/)\S+/giu
+const LETTER_OR_NUMBER_PATTERN = /[\p{L}\p{N}]/u
 /** Below this share of surviving words, an edit replaced the message instead of correcting it. */
 const MAX_KEPT_SHARE = 1 / 3
 const MIN_REPLACEMENT_TOKENS = 3
@@ -20,7 +22,12 @@ function tokens(text: string): Set<string> {
 export function isRewrittenMessage(original: string, edited: string): boolean {
   const before = tokens(original)
   const after = tokens(edited)
-  if (before.size === 0) return after.size >= MIN_REPLACEMENT_TOKENS
+  if (before.size === 0) {
+    // `x = y + z` has no words to compare, so a link added to it must not pass for new content. A lone `.` or
+    // emoji says nothing worth keeping: anything that follows it replaces it.
+    const added = LETTER_OR_NUMBER_PATTERN.test(original) ? tokens(edited.replace(CONTACT_ROUTE_PATTERN, " ")) : after
+    return added.size >= MIN_REPLACEMENT_TOKENS
+  }
   const kept = [...before].filter((token) => after.has(token)).length
   return kept / before.size < MAX_KEPT_SHARE
 }
@@ -48,7 +55,10 @@ export function isEditedIntoSpam(
   isNewMember: boolean
 ): boolean {
   const gainedLure = edited.signals.hasHan && edited.signals.hasCampaignLure && !original.signals.hasCampaignLure
-  const gainedDisguise = edited.signals.disguises.some((disguise) => !original.signals.disguises.includes(disguise))
+  const gainedDisguise = edited.signals.disguises.some(
+    // Mixed alphabets can be a typing slip, in an edit as much as in a new message.
+    (disguise) => disguise !== "mixed_alphabets" && !original.signals.disguises.includes(disguise)
+  )
   if (gainedLure || gainedDisguise) return true
 
   const hadContactRoute = hasContactRoute(original.signals) || PLAIN_LINK_PATTERN.test(original.text)

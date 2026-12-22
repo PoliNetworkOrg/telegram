@@ -20,7 +20,8 @@ describe("campaign disguises", () => {
     ["2Qoo+", 0, ["obfuscated_amount"]],
     ["P\u200bROVO\u200bC\u200bA\u200bTIVE videos", 0, ["obfuscated_text"]],
     // Cyrillic lookalikes inside Latin words
-    ["Th\u0435 chat P\u043eli B\u043e\u043ek is moving", 0, ["obfuscated_text"]],
+    ["Th\u0435 chat P\u043eli B\u043e\u043ek is moving", 0, ["mixed_alphabets"]],
+    ["h\u0435y fri\u0435nds, s\u043eme of y\u043eu alr\u0435ady know", 0, ["obfuscated_text"]],
     // Two decorative alphabets inside the same word
     ["\u{1D47B}\u{1D5A4}\u{1D40D} \u{1D5E6}\u{1D60C}\u{1D63F}", 0, ["obfuscated_text"]],
     ["🔤🔤🔤🔤🔤🔤🔤\n🔤🔤🔤🔤🔤🔤🔤🔤🔤", 16, ["emoji_wall"]],
@@ -54,6 +55,10 @@ describe("campaign edits", () => {
       false
     )
     expect(isRewrittenMessage("ciao a tuti", "ciao a tutti")).toBe(false)
+    // Without whole words to compare, only new content counts, not the added link.
+    expect(isRewrittenMessage("x = y + z", "x = y + z https://example.com/notes")).toBe(false)
+    expect(isRewrittenMessage("x", "guadagna subito, scrivi a @x_money")).toBe(true)
+    expect(isRewrittenMessage(".", "https://example.com/offer")).toBe(true)
   })
 
   it("flags a harmless message edited into a lure, however old the account is", () => {

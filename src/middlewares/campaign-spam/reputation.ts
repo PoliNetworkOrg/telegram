@@ -587,7 +587,7 @@ export class CampaignReputation {
           await this.client.set(
             this.openReviewKey(chatId, actor.id),
             [review.cardMessageId, review.attempts, review.firstAttemptAt].join(":"),
-            { EX: this.config.evidenceRetentionSeconds }
+            { EX: CAMPAIGN_REVIEW_RETENTION_SECONDS }
           )
         },
         recordConfirmed: async (signals) => {
