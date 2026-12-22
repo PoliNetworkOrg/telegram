@@ -43,7 +43,8 @@ export async function executeBanAllJob(
     }
     case "unban": {
       try {
-        const success = await api.unbanChatMember(job.data.chatId, job.data.targetId)
+        // Without only_if_banned, Telegram removes the user from the groups they are a member of.
+        const success = await api.unbanChatMember(job.data.chatId, job.data.targetId, { only_if_banned: true })
         if (!success) throw new Error("Failed to unban user")
         return
       } catch (error) {
