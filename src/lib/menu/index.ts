@@ -134,6 +134,19 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
     return { menuHash, row, col, keyboardId }
   }
 
+  /**
+   * Shows the outcome of a button press, on a best-effort basis: Telegram refuses the answer once the query is too
+   * old, but by then the callback has already run and its outcome must stand.
+   */
+  private static async answer(
+    ctx: CallbackCtx<Context>,
+    options: Parameters<Context["answerCallbackQuery"]>[0]
+  ): Promise<void> {
+    await ctx.answerCallbackQuery(options).catch((error: unknown) => {
+      logger.warn({ error }, "[MenuGen] Cannot answer the callback query")
+    })
+  }
+
   private composer: Composer<C> = new Composer<C>()
   private menus: Map<string, Menu<unknown>> = new Map()
 
@@ -164,13 +177,13 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
         .then(async (result) => {
           if (result?.newData) await menu.updateData(keyboardId, result.newData)
           if (result?.deleteData) await menu.deleteData(keyboardId)
-          return ctx.answerCallbackQuery({ text: result?.feedback })
+          await MenuGenerator.answer(ctx, { text: result?.feedback })
         })
         .catch(async (e: unknown) => {
           logger.error({ e }, "ERROR WHILE CALLING MENU CB")
           await ctx.editMessageReplyMarkup().catch(() => {})
           const result = await menu.onExpiredButtonPress?.({ data: null, ctx })
-          await ctx.answerCallbackQuery({
+          await MenuGenerator.answer(ctx, {
             text: result?.feedback ?? "This button is no longer available",
             show_alert: true,
           })
