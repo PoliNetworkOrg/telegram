@@ -292,17 +292,25 @@ export class TgLogger extends Module<ModuleShared> {
     }
 
     try {
-      // The audit log and Telegram do not reflect a pending operation yet. It can be reverted, and is never duplicated.
-      const pending = await modules.get("banAll").getPendingFlow(targetId)
-      const rejection = pending ? null : await findBanAllRejection(this.shared.api, type, targetId)
-      if (rejection === "ALREADY_BANNED")
+      const rejection = await findBanAllRejection(this.shared.api, type, targetId, () =>
+        modules.get("banAll").getLatestOperation(targetId)
+      )
+      if (rejection?.code === "IN_PROGRESS")
+        return { started: true, message: fmt(({ b }) => b`${type} All was already started.`) }
+      if (rejection?.code === "ALREADY_BANNED")
         return {
           started: false,
           alreadyBanned: true,
           message: fmt(({ n }) => n`This user is already banned from all groups`),
         }
-      if (rejection === "NOT_BANNED")
-        return { started: false, message: fmt(({ n }) => n`This user is not banned in any group`) }
+      if (rejection?.code === "NOT_BANNED")
+        return {
+          started: false,
+          message:
+            rejection.inaccessible === 0
+              ? fmt(({ n }) => n`This user is not banned in any group`)
+              : fmt(({ n }) => n`No ban found, but the bot cannot access ${rejection.inaccessible} group(s)`),
+        }
     } catch (error) {
       logger.error({ error, targetId, type, entryPoint }, "[banall] Cannot check the target's bans")
       return {

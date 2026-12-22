@@ -6,7 +6,7 @@ import type { ModuleShared } from "@/utils/types"
 const state = vi.hoisted(() => ({
   history: vi.fn(),
   groups: vi.fn(),
-  pending: vi.fn(),
+  latest: vi.fn(),
   initiate: vi.fn(),
 }))
 vi.mock("@/logger", () => ({ logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
@@ -18,7 +18,7 @@ vi.mock("@/backend", () => ({
   },
 }))
 vi.mock("@/modules", () => ({
-  modules: { get: () => ({ getPendingFlow: state.pending, initiateBanAll: state.initiate }) },
+  modules: { get: () => ({ getLatestOperation: state.latest, initiateBanAll: state.initiate }) },
 }))
 vi.mock("@/modules/moderation/ban-all-immunity", () => ({ isBanAllImmune: async () => false }))
 vi.mock("@/modules/tg-logger/report", () => ({ getReportText: vi.fn(), reportMenu: vi.fn() }))
@@ -49,8 +49,8 @@ async function start(type: "BAN" | "UNBAN") {
   return tgLogger.banAll(42, moderator, type, "command")
 }
 
-function refusal(errorCode: number) {
-  return new GrammyError("refused", { ok: false, error_code: errorCode, description: "refused" }, "getChatMember", {})
+function refusal(errorCode: number, description: string) {
+  return new GrammyError("refused", { ok: false, error_code: errorCode, description }, "getChatMember", {})
 }
 
 function expectNotStarted() {
@@ -66,7 +66,7 @@ beforeEach(() => {
     { telegramId: -1002, hide: false },
     { telegramId: -1003, hide: true },
   ])
-  state.pending.mockResolvedValue(null)
+  state.latest.mockResolvedValue(null)
   state.initiate.mockResolvedValue({ alreadyExisted: false, messageId: 1 })
   getChatMember.mockResolvedValue({ status: "left" })
   sendMessage.mockResolvedValue({ message_id: 1 })
@@ -94,8 +94,24 @@ describe("BanAll on a user who is already banned", () => {
 
   it("starts while an UnbanAll is pending, whatever the audit log says", async () => {
     state.history.mockResolvedValue([{ type: "ban_all", groupId: null }])
-    state.pending.mockResolvedValue({ banAll: { type: "UNBAN" } })
+    state.latest.mockResolvedValue({ type: "UNBAN", requestedAt: 1, pendingMessageId: 5 })
     expect(await start("BAN")).toMatchObject({ started: true })
+  })
+
+  it("trusts the latest operation over an audit log that lags behind", async () => {
+    state.history.mockResolvedValue([{ type: "ban_all", groupId: null }])
+    state.latest.mockResolvedValue({ type: "UNBAN", requestedAt: 1, pendingMessageId: null })
+    expect(await start("BAN")).toMatchObject({ started: true })
+
+    state.history.mockResolvedValue([])
+    state.latest.mockResolvedValue({ type: "BAN", requestedAt: 2, pendingMessageId: null })
+    expect(await start("BAN")).toMatchObject({ started: false, alreadyBanned: true })
+  })
+
+  it("reuses a BanAll in progress", async () => {
+    state.latest.mockResolvedValue({ type: "BAN", requestedAt: 1, pendingMessageId: 5 })
+    expect(await start("BAN")).toMatchObject({ started: true })
+    expectNotStarted()
   })
 
   it("does not start when the audit log is unavailable", async () => {
@@ -122,7 +138,7 @@ describe("UnbanAll on a user who is not banned", () => {
 
   it.each([
     ["is in force", () => state.history.mockResolvedValue([{ type: "ban_all", groupId: null }])],
-    ["is pending", () => state.pending.mockResolvedValue({ banAll: { type: "BAN" } })],
+    ["is pending", () => state.latest.mockResolvedValue({ type: "BAN", requestedAt: 1, pendingMessageId: 5 })],
   ])("starts without asking Telegram when a BanAll %s", async (_, arrange) => {
     arrange()
     expect(await start("UNBAN")).toMatchObject({ started: true })
@@ -150,15 +166,29 @@ describe("UnbanAll on a user who is not banned", () => {
     expect(getChatMember).toHaveBeenCalledTimes(60)
   })
 
-  it("takes a refusal by Telegram as no ban in that group", async () => {
-    getChatMember.mockRejectedValue(refusal(400))
+  it("takes a user unknown to the group as not banned there", async () => {
+    getChatMember.mockRejectedValue(refusal(400, "Bad Request: user not found"))
     const result = await start("UNBAN")
     expect(result.message).toContain("not banned in any group")
     expectNotStarted()
   })
 
+  it("says when some groups are out of the bot's reach", async () => {
+    getChatMember.mockRejectedValueOnce(refusal(403, "Forbidden: bot was kicked from the supergroup chat"))
+    const result = await start("UNBAN")
+    expect(result.message).toContain("cannot access 1 group")
+    expectNotStarted()
+  })
+
+  it("can revert a BanAll requested during the scan", async () => {
+    state.latest.mockResolvedValueOnce(null)
+    state.latest.mockResolvedValue({ type: "BAN", requestedAt: 1, pendingMessageId: 5 })
+    expect(await start("UNBAN")).toMatchObject({ started: true })
+    expect(state.initiate).toHaveBeenCalledOnce()
+  })
+
   it("does not claim that the user is not banned when a group could not be checked", async () => {
-    getChatMember.mockRejectedValueOnce(refusal(429))
+    getChatMember.mockRejectedValueOnce(refusal(429, "Too Many Requests: retry after 5"))
     const result = await start("UNBAN")
     expect(result.started).toBe(false)
     expect(result.message).toContain("Cannot check")

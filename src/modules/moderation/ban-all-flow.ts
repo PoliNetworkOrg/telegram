@@ -97,6 +97,10 @@ export function assertBanAllQueueCapacity(outstandingJobs: number, requestedJobs
   throw new BanAllQueueCapacityError(outstandingJobs, requestedJobs, maximumJobs)
 }
 
+export function banAllTargetId({ target }: BanAll): number {
+  return typeof target === "number" ? target : target.id
+}
+
 /** Creates a stable parent job ID for retry-safe network moderation. */
 export function banAllFlowId(type: BanAll["type"], idempotencyKey: string): string {
   return `ban-all-${type.toLowerCase()}-${idempotencyKey}`
@@ -108,10 +112,11 @@ export function createBanAllFlow(
   messageId: number,
   chats: number[],
   idempotencyKey?: string,
-  audit?: BanAllFlow["data"]["audit"]
+  audit?: BanAllFlow["data"]["audit"],
+  requestedAt = Date.now()
 ): BanAllFlow {
   const banType = banAll.type === "BAN" ? "ban" : "unban"
-  const targetId = typeof banAll.target === "number" ? banAll.target : banAll.target.id
+  const targetId = banAllTargetId(banAll)
   const parentJobId = idempotencyKey ? banAllFlowId(banAll.type, idempotencyKey) : undefined
   const parentOptions = parentJobId
     ? {
@@ -125,7 +130,7 @@ export function createBanAllFlow(
     name: `${banType}_all`,
     queueName: BAN_ALL_QUEUE_CONFIG.ORCHESTRATOR_QUEUE,
     data: { banAll, messageId, ...(audit ? { audit } : {}) },
-    opts: parentOptions,
+    opts: { ...parentOptions, timestamp: requestedAt },
     children: chats.map((chatId) => ({
       name: banType,
       queueName: BAN_ALL_QUEUE_CONFIG.EXECUTOR_QUEUE,

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BanAllFlow } from "@/modules/moderation/ban-all-flow"
 import type { BanAll } from "@/modules/tg-logger/ban-all"
 
@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   getJob: vi.fn(),
   getJobs: vi.fn(),
   getGroups: vi.fn(),
+  latest: new Map<string, Record<string, string>>(),
   workers: new Map<string, (job: unknown) => Promise<unknown>>(),
 }))
 vi.mock("bullmq", () => ({
@@ -30,6 +31,20 @@ vi.mock("bullmq", () => ({
     add = state.add
   },
 }))
+vi.mock("@/redis", () => ({
+  redis: {
+    hGetAll: async (key: string) => state.latest.get(key) ?? {},
+    // Mirrors the store's script: a later operation is never overwritten.
+    eval: async (
+      _: string,
+      { keys: [key], arguments: [type, requestedAt] }: { keys: string[]; arguments: string[] }
+    ) => {
+      if (Number(state.latest.get(key)?.requestedAt ?? 0) > Number(requestedAt)) return 0
+      state.latest.set(key, { type, requestedAt })
+      return 1
+    },
+  },
+}))
 vi.mock("@/env", () => ({ env: { REDIS_PORT: 6379 } }))
 vi.mock("@/backend", () => ({
   serviceBackend: { tg: { groups: { getAll: { query: state.getGroups } } } },
@@ -48,6 +63,7 @@ const banAll: BanAll = {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  state.latest.clear()
   state.getJob.mockResolvedValue(null)
   state.getJobs.mockResolvedValue([])
   state.getGroups.mockResolvedValue([{ telegramId: -1001, hide: false }])
@@ -76,7 +92,7 @@ describe("ban-all enqueue audit recovery", () => {
     const queue = new BanAllQueue()
     await queue.initiateBanAll(banAll, 99, "telegram_chat_admin", "operation")
     const flow = state.add.mock.calls[0]?.[0] as BanAllFlow
-    state.getJob.mockResolvedValue({ data: flow.data })
+    state.getJob.mockResolvedValue({ data: flow.data, timestamp: flow.opts?.timestamp })
     expect(await queue.initiateBanAll(banAll, 100, "idp_permission", "operation")).toEqual({
       alreadyExisted: true,
       messageId: 99,
@@ -93,6 +109,7 @@ describe("ban-all enqueue audit recovery", () => {
     expect(process).toBeDefined()
     await process?.({
       data: flow.data,
+      timestamp: flow.opts?.timestamp,
       name: "ban_all",
       getDependenciesCount: async () => ({ processed: 1 }),
       updateProgress: vi.fn(async () => undefined),
@@ -101,10 +118,15 @@ describe("ban-all enqueue audit recovery", () => {
   })
 })
 
-describe("ban-all pending operations", () => {
+describe("the latest operation on a target", () => {
+  const unbanAll: BanAll = { ...banAll, type: "UNBAN" }
   const job = (type: BanAll["type"], timestamp: number, target: BanAll["target"] = 42) => ({
     timestamp,
     data: { banAll: { ...banAll, type, target }, messageId: timestamp },
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
   })
 
   it("joins a pending operation of the same type instead of duplicating it", async () => {
@@ -126,7 +148,47 @@ describe("ban-all pending operations", () => {
 
   it("ignores operations on other users", async () => {
     state.getJobs.mockResolvedValue([job("BAN", 1, { id: 43, is_bot: false, first_name: "Other" })])
-    expect(await new BanAllQueue().getPendingFlow(42)).toBeNull()
-    expect(await new BanAllQueue().getPendingFlow(43)).toMatchObject({ messageId: 1 })
+    expect(await new BanAllQueue().getLatestOperation(42)).toBeNull()
+    expect(await new BanAllQueue().getLatestOperation(43)).toMatchObject({ pendingMessageId: 1 })
+  })
+
+  it("is known as soon as the flow is accepted and after it left the queue", async () => {
+    const queue = new BanAllQueue()
+    await queue.initiateBanAll(banAll, 99, "idp_permission")
+    await queue.initiateBanAll(unbanAll, 100, "idp_permission")
+    expect(await queue.getLatestOperation(42)).toMatchObject({ type: "UNBAN", pendingMessageId: null })
+  })
+
+  it("is not an older operation that is still running", async () => {
+    const queue = new BanAllQueue()
+    await queue.initiateBanAll(unbanAll, 100, "idp_permission")
+    state.getJobs.mockResolvedValue([job("BAN", 1)])
+    expect(await queue.getLatestOperation(42)).toMatchObject({ type: "UNBAN", pendingMessageId: null })
+  })
+
+  it("keeps the order of operations requested in the same millisecond", async () => {
+    vi.useFakeTimers()
+    const queue = new BanAllQueue()
+    await queue.initiateBanAll(banAll, 99, "idp_permission")
+    await queue.initiateBanAll(unbanAll, 100, "idp_permission")
+    const [ban, unban] = state.add.mock.calls.map(([flow]) => (flow as BanAllFlow).opts?.timestamp ?? 0)
+    expect(unban).toBe(ban + 1)
+  })
+
+  it("does not audit a reverted BanAll again when it completes", async () => {
+    const queue = new BanAllQueue()
+    await queue.initiateBanAll(banAll, 99, "idp_permission")
+    await queue.initiateBanAll(unbanAll, 100, "idp_permission")
+    expect(state.audit).toHaveBeenCalledTimes(2)
+    const flow = state.add.mock.calls[0]?.[0] as BanAllFlow
+    await state.workers.get("[ban_all.orchestrator]")?.({
+      data: flow.data,
+      timestamp: flow.opts?.timestamp,
+      name: "ban_all",
+      getDependenciesCount: async () => ({ processed: 1 }),
+      updateProgress: vi.fn(async () => undefined),
+    })
+    expect(state.audit).toHaveBeenCalledTimes(2)
+    expect(await queue.getLatestOperation(42)).toMatchObject({ type: "UNBAN" })
   })
 })
