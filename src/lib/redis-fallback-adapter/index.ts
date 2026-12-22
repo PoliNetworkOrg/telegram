@@ -21,8 +21,8 @@ const defaultLogger: Logger = {
 interface RedisFallbackAdapterOptions<T, M extends RedisModules, F extends RedisFunctions, S extends RedisScripts> {
   /** Redis client instance, or options to create one */
   redis: RedisClientType<M, F, S> | RedisClientOptions<M, F, S>
-  /** Time to live for each entry in seconds, uses redis' EXPIRE command */
-  ttl?: number
+  /** Time to live for each entry in seconds, or how to tell it from the entry; uses redis' EXPIRE command */
+  ttl?: number | ((value: T) => number)
   /**
    * Prefix for each key stored in redis, to avoid collisions, if not provided a
    * default one will be used to ensure uniqueness across multiple instances
@@ -124,8 +124,10 @@ export class RedisFallbackAdapter<
    */
   private async _write(key: string, value: T) {
     await this.redisClient.set(this.getKey(key), this.stringify(value))
-    if (this.options.ttl) {
-      await this.redisClient.expire(this.getKey(key), this.options.ttl)
+    const { ttl: option } = this.options
+    const ttl = typeof option === "function" ? option(value) : option
+    if (ttl) {
+      await this.redisClient.expire(this.getKey(key), ttl)
     }
   }
 

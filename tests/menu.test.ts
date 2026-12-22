@@ -16,24 +16,26 @@ vi.mock("@/lib/redis-fallback-adapter", () => ({
   },
 }))
 
-import { MenuGenerator } from "@/lib/menu"
+import { type CallbackCtx, MenuGenerator, newKeyboardId } from "@/lib/menu"
 import { logger } from "@/logger"
 import { getUpdateConcurrencyKeys } from "@/utils/bot-resilience"
 
 const onBan = vi.fn()
 const onIgnore = vi.fn()
 const onExpired = vi.fn()
+const onOutcome = vi.fn()
 type Data = { target: number | null; note?: string }
-const createKeyboard = MenuGenerator.getInstance<Context>().create<Data>(
+const createKeyboard = MenuGenerator.getInstance<Context>().create<Data, string>(
   "test-menu",
   ({ target }) => target,
   [
     [
-      { text: "Ban", cb: onBan },
+      { id: "ban", text: "Ban", cb: onBan },
       { text: "Ignore", cb: onIgnore },
     ],
   ],
-  onExpired
+  onExpired,
+  { onOutcome }
 )
 
 type Call = [method: string, text?: string]
@@ -95,6 +97,7 @@ beforeEach(() => {
   onBan.mockResolvedValue({ feedback: "Done", newData: { target: 1, note: "updated" } })
   onIgnore.mockResolvedValue({ feedback: "Ignored", deleteData: true })
   onExpired.mockResolvedValue(null)
+  onOutcome.mockResolvedValue(undefined)
 })
 
 describe("menu outcomes", () => {
@@ -198,5 +201,53 @@ describe("simultaneous presses", () => {
 
     expect(onBan).toHaveBeenCalledTimes(2)
     expect(running.max).toBe(2)
+  })
+})
+
+describe("outcomes and presses from outside Telegram", () => {
+  const outsidePress = (keyboardId: string, button = "ban") =>
+    MenuGenerator.getInstance<Context>().pressButton("test-menu", keyboardId, button, {} as CallbackCtx<Context>)
+
+  it("reports what an action changed, and nothing for a refused one", async () => {
+    const { press } = createBot()
+    const keyboardId = newKeyboardId()
+    const keyboard = await createKeyboard({ target: 1 }, keyboardId)
+    await press(keyboard, BAN)
+    expect(onOutcome).not.toHaveBeenCalled()
+
+    onBan.mockResolvedValueOnce({ feedback: "Banned", outcome: "banned" })
+    await press(keyboard, BAN)
+    expect(onOutcome).toHaveBeenCalledExactlyOnceWith(keyboardId, "banned", expect.anything())
+  })
+
+  it("answers the press even if the outcome cannot be reported", async () => {
+    const { press, calls } = createBot()
+    onBan.mockResolvedValueOnce({ feedback: "Banned", outcome: "banned" })
+    onOutcome.mockRejectedValueOnce(new Error("Redis down"))
+    await press(await createKeyboard({ target: 1 }), BAN)
+
+    expect(calls).toEqual([["answerCallbackQuery", "Banned"]])
+  })
+
+  it("shares the queue and the data with the buttons in Telegram", async () => {
+    const { press } = createBot()
+    const running = trackOverlap(onBan)
+    const keyboardId = newKeyboardId()
+    const keyboard = await createKeyboard({ target: 1 }, keyboardId)
+    await Promise.all([press(keyboard, BAN), outsidePress(keyboardId)])
+
+    expect(onBan).toHaveBeenCalledOnce()
+    expect(running.max).toBe(1)
+    expect(await outsidePress(keyboardId)).toEqual({ status: "gone" })
+  })
+
+  it("tells an action that took effect from a refused one", async () => {
+    const keyboardId = newKeyboardId()
+    await createKeyboard({ target: 1 }, keyboardId)
+    onBan.mockResolvedValueOnce({ feedback: "Not allowed" }).mockResolvedValueOnce({ outcome: "banned" })
+
+    expect(await outsidePress(keyboardId)).toEqual({ status: "done", feedback: "Not allowed", changed: false })
+    expect(await outsidePress(keyboardId)).toEqual({ status: "done", feedback: undefined, changed: true })
+    await expect(outsidePress(keyboardId, "missing")).rejects.toThrow("no button missing")
   })
 })
