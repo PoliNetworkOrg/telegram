@@ -143,7 +143,7 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
     options: Parameters<Context["answerCallbackQuery"]>[0]
   ): Promise<void> {
     await ctx.answerCallbackQuery(options).catch((error: unknown) => {
-      logger.warn({ error }, "[MenuGen] Cannot answer the callback query")
+      logger.warn({ err: error }, "[MenuGen] Cannot answer the callback query")
     })
   }
 
@@ -180,7 +180,7 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
           await MenuGenerator.answer(ctx, { text: result?.feedback })
         })
         .catch(async (e: unknown) => {
-          logger.error({ e }, "ERROR WHILE CALLING MENU CB")
+          logger.error({ err: e, ...logContext }, "ERROR WHILE CALLING MENU CB")
           await ctx.editMessageReplyMarkup().catch(() => {})
           const result = await menu.onExpiredButtonPress?.({ data: null, ctx })
           await MenuGenerator.answer(ctx, {
