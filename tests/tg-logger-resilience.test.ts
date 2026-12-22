@@ -2,6 +2,7 @@ import { InlineKeyboard } from "grammy"
 import type { Message } from "grammy/types"
 import { describe, expect, it, vi } from "vitest"
 import { ModuleCoordinator } from "@/lib/modules"
+import { ScheduledDeletions } from "@/modules/scheduled-deletions"
 import { TgLogger } from "@/modules/tg-logger"
 import type { ModuleShared } from "@/utils/types"
 
@@ -63,6 +64,54 @@ describe("TgLogger flood protection", () => {
 
     expect(getChat).toHaveBeenCalledTimes(1)
     expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("TgLogger in-chat moderation notices", () => {
+  async function setup() {
+    const sendMessage = vi.fn().mockResolvedValue({ message_id: 1 })
+    const schedule = vi.fn().mockResolvedValue(undefined)
+    const getChat = vi.fn().mockResolvedValue({ id: -1001, type: "supergroup", title: "Test group" })
+    const tgLogger = new TgLogger(-10099, {
+      actionRequired: 10,
+      adminActions: 5,
+      autoModeration: 7,
+      banAll: 13,
+      deletedMessages: 130,
+      exceptions: 3,
+      grants: 402,
+      groupManagement: 33,
+    })
+    const scheduledDeletions = Object.assign(new ScheduledDeletions({} as never), { schedule, start: vi.fn() })
+    const coordinator = new ModuleCoordinator({ tgLogger, scheduledDeletions }, async () => {
+      return {
+        api: { getChat, sendMessage },
+        botInfo: { id: 7, is_bot: true, first_name: "Bot", username: "test_bot" },
+      } as unknown as ModuleShared
+    })
+    await coordinator.ready()
+    return { tgLogger, sendMessage, schedule }
+  }
+
+  const action = {
+    action: "BAN" as const,
+    from: { id: 8, is_bot: false, first_name: "Moderator" },
+    basis: "idp_permission" as const,
+    target: { id: 42, is_bot: false, first_name: "Target" },
+    chat: { id: -1001, type: "supergroup" as const, title: "Test group" },
+  }
+
+  it("schedules the notice for deletion after two minutes", async () => {
+    const { tgLogger, sendMessage, schedule } = await setup()
+    await tgLogger.moderationAction(action)
+    expect(sendMessage.mock.calls.map(([chatId]) => chatId)).toEqual([-10099, -1001])
+    await vi.waitFor(() => expect(schedule).toHaveBeenCalledExactlyOnceWith(-1001, 1, 120_000))
+  })
+
+  it("only writes to the log group when the notice is disabled", async () => {
+    const { tgLogger, sendMessage } = await setup()
+    await tgLogger.moderationAction({ ...action, notifyInChat: false })
+    expect(sendMessage.mock.calls.map(([chatId]) => chatId)).toEqual([-10099])
   })
 })
 

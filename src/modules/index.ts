@@ -4,6 +4,7 @@ import type { ModuleShared } from "@/utils/types"
 import { Awaiter } from "@/utils/wait"
 import { AuditLog } from "./audit"
 import { BanAllQueue } from "./moderation/ban-all"
+import { ScheduledDeletions } from "./scheduled-deletions"
 import { influxClient } from "./telemetry/influxdb"
 import { TgLogger } from "./tg-logger"
 
@@ -24,6 +25,7 @@ export const modules = new ModuleCoordinator(
     webSocket: new WebSocketClient(),
     banAll: new BanAllQueue(),
     audit: new AuditLog(),
+    scheduledDeletions: new ScheduledDeletions(),
     influx: influxClient,
   },
   async () => {

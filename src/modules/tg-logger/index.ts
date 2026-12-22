@@ -8,15 +8,18 @@ import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate } from "@/utils/bot-resilience"
 import { groupMessagesByChat, stripChatId } from "@/utils/chat"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
 import type { ModuleShared } from "@/utils/types"
-import { after } from "@/utils/wait"
 import { modules } from ".."
 import { BanAllQueueCapacityError } from "../moderation/ban-all-flow"
 import { type BanAllEntryPoint, isBanAllImmune } from "../moderation/ban-all-immunity"
 import type { ModerationAction, Moderator, PreDeleteResult } from "../moderation/types"
+import type { ScheduledDeletions } from "../scheduled-deletions"
 import { type BanAll, getBanAllText } from "./ban-all"
 import { grantCreatedMenu, grantMessageMenu } from "./grants"
 import { getReportText, type Report, reportMenu } from "./report"
 import type * as Types from "./types"
+
+/** How long moderation notices stay in the group. */
+const IN_CHAT_NOTICE_TTL_MS = 120_000
 
 type REPORT_RESULT = "SENT" | "ALREADY_SENT" | "ERROR"
 
@@ -390,7 +393,7 @@ export class TgLogger extends Module<ModuleShared> {
       : undefined
     if (!shouldLog) return mainMsg
     await this.log(isAutoModeration ? this.topics.autoModeration : this.topics.adminActions, mainMsg, { reply_markup })
-    if (!isAutoModeration) void this.logModActionInChat(props)
+    if (!isAutoModeration && props.notifyInChat !== false) void this.logModActionInChat(props)
     return mainMsg
   }
 
@@ -682,7 +685,7 @@ export class TgLogger extends Module<ModuleShared> {
       { sep: "\n" }
     )
 
-    await this.shared.api
+    const sent = await this.shared.api
       .sendMessage(p.chat.id, msg, {
         disable_notification: false,
         link_preview_options: { is_disabled: true },
@@ -694,8 +697,9 @@ export class TgLogger extends Module<ModuleShared> {
         )
         return null
       })
-      .then(after(120_000))
-      .then((sent) => sent && this.shared.api.deleteMessage(p.chat.id, sent.message_id))
-      .catch(() => {})
+    if (!sent) return
+
+    const deletions: ScheduledDeletions = this.getModule("scheduledDeletions")
+    await deletions.schedule(p.chat.id, sent.message_id, IN_CHAT_NOTICE_TTL_MS)
   }
 }

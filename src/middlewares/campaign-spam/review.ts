@@ -115,7 +115,8 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
                 access.moderator,
                 null,
                 undefined,
-                "Campaign spam confirmed by moderator"
+                "Campaign spam confirmed by moderator",
+                { notifyInChat: false }
               )
               if (localBan.isErr()) return { completed: false, feedback: localBan.error.strError }
 
