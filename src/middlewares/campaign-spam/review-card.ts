@@ -209,7 +209,7 @@ function formatStatus(
 ): FormattedString[] {
   if (!message && suspicion === "low")
     return [
-      fmt`👀 ${bold("Now:")} it can write text only, and every message is checked, until you decide. It has not written anything yet, so you are judging the profile alone.`,
+      fmt`👀 ${bold("Now:")} it can write text only, and every message is checked, until you decide. A suspicious message would mute it and send a new card that replaces this one. It has not written anything yet, so you are judging the profile alone.`,
     ]
   if (!message)
     return [

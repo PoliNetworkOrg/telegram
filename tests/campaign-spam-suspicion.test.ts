@@ -5,6 +5,7 @@ import { joinSuspicion, messageSuspicion } from "@/middlewares/campaign-spam/sus
 describe("campaign suspicion", () => {
   it.each<[CampaignSpamReason[], "high" | "medium"]>([
     [["han_with_mention", "known_handle"], "high"],
+    [["confirmed_signature"], "high"],
     [["campaign_lure", "first_post"], "high"],
     [["obfuscated_amount", "fresh_user"], "high"],
     [["edited_into_spam", "campaign_lure"], "high"],

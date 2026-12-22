@@ -393,7 +393,6 @@ export function classifyCampaignMessage(
   context: CampaignMessageContext = {}
 ): CampaignClassification {
   const banReasons: CampaignSpamReason[] = []
-  if (reputation.confirmedSignature) banReasons.push("confirmed_signature")
   if (reputation.deniedUser) banReasons.push("denied_user")
   if (reputation.knownViaBot) banReasons.push("known_via_bot")
   if (reputation.globalBurst) banReasons.push("global_burst")
@@ -401,6 +400,8 @@ export function classifyCampaignMessage(
   if (banReasons.length > 0) return { decision: "ban_all", reasons: banReasons }
 
   const reasons: CampaignSpamReason[] = []
+  // Repeating a known text is no proof against its author, who may be quoting it: moderators decide.
+  if (reputation.confirmedSignature) reasons.push("confirmed_signature")
   if (context.editedIntoSpam) reasons.push("edited_into_spam")
   if (context.autoReply) reasons.push("auto_reply")
   if (context.campaignProfile) reasons.push("campaign_profile")
@@ -423,6 +424,7 @@ export function classifyCampaignMessage(
   if (signals.hasInlineKeyboard) supportingReasons.push("inline_keyboard")
 
   const isConclusive =
+    reputation.confirmedSignature ||
     context.editedIntoSpam ||
     context.autoReply ||
     (signals.hasHan && signals.hasCampaignLure) ||

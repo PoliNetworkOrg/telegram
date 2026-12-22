@@ -106,18 +106,27 @@ describe("campaign spam classifier", () => {
     expect(
       classifyCampaignMessage(signals, {
         ...EMPTY_CAMPAIGN_REPUTATION,
-        confirmedSignature: true,
-      })
-    ).toEqual({ decision: "ban_all", reasons: ["confirmed_signature"] })
-
-    expect(
-      classifyCampaignMessage(signals, {
-        ...EMPTY_CAMPAIGN_REPUTATION,
         globalBurst: true,
         distinctAuthors: 3,
         distinctChats: 2,
       })
     ).toEqual({ decision: "ban_all", reasons: ["global_burst"] })
+  })
+
+  it("quarantines a text already confirmed as spam instead of banning its author", () => {
+    const confirmed = { ...EMPTY_CAMPAIGN_REPUTATION, confirmedSignature: true }
+
+    // Nothing else is suspicious here, and the author is an established member.
+    expect(classifyCampaignMessage(extractCampaignSignals({ text: "请勿联系 @cash_helper_47" }), confirmed)).toEqual({
+      decision: "quarantine",
+      reasons: ["confirmed_signature", "han_with_mention"],
+    })
+    expect(
+      classifyCampaignMessage(extractCampaignSignals({ text: "请勿联系 @cash_helper_47" }), {
+        ...confirmed,
+        slowFlood: true,
+      })
+    ).toEqual({ decision: "ban_all", reasons: ["slow_flood"] })
   })
 
   it("allows an established member to warn others about a denied handle", () => {

@@ -38,7 +38,8 @@ confirmed campaigns. Thresholds are defined in `src/middlewares/campaign-spam/ru
 
 The guard learns a signature after either three distinct authors send it in two chats within ten minutes, or four
 distinct authors send it in two chats within four hours. The
-slow tier keeps one-chat repetition below BanAll to avoid treating a copied local notice as a network campaign. Redis
+slow tier keeps one-chat repetition below BanAll to avoid treating a copied local notice as a network campaign. A
+learned signature alone never bans: whoever sends the same text later is quarantined with high suspicion. Redis
 retains hashed signatures, handles, URL domains, contact phone numbers, display-name fingerprints, and campaign user
 IDs for 30 days. Raw message retention does not change.
 
@@ -93,7 +94,9 @@ The card shows a suspicion level, defined in `src/middlewares/campaign-spam/susp
 | Low | Joins only: the display name matches fewer than three confirmed campaign accounts | None: text-only, every message checked | - |
 
 A repeated offence in the same chat sends a new card, with the attempt count, that replaces the previous one. The level
-of an undecided review can rise but never drops. Joins above Low stay read-only until a moderator decides.
+of an undecided review can rise but never drops. Joins above Low stay read-only until a moderator decides. If a Low
+account sends a suspicious message, it rises to the level of that message: the mute replaces the text-only restriction,
+which does not come back when the mute ends.
 
 Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
 message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also ban
@@ -110,7 +113,7 @@ group. Ordinary requested and direct joins keep the permissions of the group. Fo
 seven days the bot remembers that they have not written yet, so waiting beyond the freshness window does not bypass the
 stricter check on the first message. The gate declines exact campaign user IDs and exact
 display-name fingerprints repeated by three confirmed campaign accounts. A no-username profile containing several
-campaign markers stays read-only for moderator review; a partial exact match may write text only. One benign post and
+campaign markers stays read-only for moderator review; a partial exact match may write text only, as long as it sends nothing suspicious. One benign post and
 the ordinary timeout cannot clear either review hold. Names that many people share, such as `A`, `gg`, or a single first name, never
 count as a match. Review permissions, callback data, pending state, and replay protection share a
 bounded 365-day lifecycle. If the review item cannot be delivered, the restriction is lifted and the account follows the
