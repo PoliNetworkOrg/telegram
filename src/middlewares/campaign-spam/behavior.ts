@@ -4,9 +4,12 @@ const HAN_CHARACTER_PATTERN = /\p{Script=Han}/gu
 const WORD_PATTERN = /[\p{L}\p{N}]{2,}/gu
 const PLAIN_LINK_PATTERN = /(?:https?:\/\/|www\.|t\.me\/)\S/iu
 const CONTACT_ROUTE_PATTERN = /@\w+|(?:https?:\/\/|www\.|t\.me\/)\S+/giu
-const NOT_LETTER_OR_NUMBER_PATTERN = /[^\p{L}\p{N}]/gu
+/** Something to read, as opposed to a formula, a price, or an emoji. */
+const READABLE_WORD_PATTERN = /\p{L}{2,}|\p{Script=Han}/u
+/** The parts of a formula: `x = 2y` has `x`, `2`, and `y`. */
+const SYMBOL_PATTERN = /\p{L}+|\p{N}+/gu
 /** Below this share of surviving words, an edit replaced the message instead of correcting it. */
-const MAX_KEPT_SHARE = 1 / 3
+const MIN_KEPT_SHARE = 1 / 3
 const MIN_REPLACEMENT_TOKENS = 3
 
 const INSTANT_REPLY_MIN_CHARACTERS = 20
@@ -18,20 +21,29 @@ function tokens(text: string): Set<string> {
   return new Set([...words, ...(normalized.match(HAN_CHARACTER_PATTERN) ?? [])])
 }
 
+function symbols(text: string): Set<string> {
+  return new Set(text.normalize("NFKC").toLowerCase().match(SYMBOL_PATTERN) ?? [])
+}
+
+function countKept(before: Set<string>, after: Set<string>): number {
+  return [...before].filter((part) => after.has(part)).length
+}
+
 /** Tells whether an edit replaced the message with a different one. */
 export function isRewrittenMessage(original: string, edited: string): boolean {
   const before = tokens(original)
   const after = tokens(edited)
-  if (before.size === 0) {
-    // `x = y + z` has no words to compare: while it is still there, a link added next to it is not new content.
-    // A lone `.` or emoji says nothing worth keeping, so anything that follows it replaces it.
-    const content = original.replace(NOT_LETTER_OR_NUMBER_PATTERN, "")
-    const editedText = edited.replace(CONTACT_ROUTE_PATTERN, " ")
-    const isKept = content !== "" && editedText.replace(NOT_LETTER_OR_NUMBER_PATTERN, "").includes(content)
-    return (isKept ? tokens(editedText) : after).size >= MIN_REPLACEMENT_TOKENS
-  }
-  const kept = [...before].filter((token) => after.has(token)).length
-  return kept / before.size < MAX_KEPT_SHARE
+  if (before.size > 0 && countKept(before, after) / before.size >= MIN_KEPT_SHARE) return false
+  if (READABLE_WORD_PATTERN.test(original.normalize("NFKC"))) return true
+
+  // `y = 2x + 1` has no words to compare, only symbols. A link next to it is not content that replaces it.
+  const editedText = edited.replace(CONTACT_ROUTE_PATTERN, " ")
+  const originalSymbols = symbols(original)
+  const kept = countKept(originalSymbols, symbols(editedText))
+  const isKept = kept > 0 && kept / originalSymbols.size >= MIN_KEPT_SHARE
+  // One surviving symbol can be a coincidence: `1` → `Earn 1 million from home`.
+  if (isKept && kept > 1) return false
+  return (isKept ? tokens(editedText) : after).size >= MIN_REPLACEMENT_TOKENS
 }
 
 function hasContactRoute(signals: CampaignMessageSignals): boolean {

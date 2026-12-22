@@ -55,12 +55,30 @@ describe("campaign edits", () => {
       false
     )
     expect(isRewrittenMessage("ciao a tuti", "ciao a tutti")).toBe(false)
-    // Without whole words to compare, only new content counts, not the added link.
-    expect(isRewrittenMessage("x = y + z", "x = y + z https://example.com/notes")).toBe(false)
-    expect(isRewrittenMessage("x = y + z", "x = y - z https://example.com/notes")).toBe(false)
-    expect(isRewrittenMessage("x", "guadagna subito, scrivi a @x_money")).toBe(true)
-    expect(isRewrittenMessage("x", "https://example.com/offer")).toBe(true)
-    expect(isRewrittenMessage(".", "https://example.com/offer")).toBe(true)
+  })
+
+  it.each([
+    ["x = y + z", "x = y + z https://example.com/notes"],
+    ["x = y + z", "x = y - z https://example.com/notes"],
+    ["x = y + z", "x = y + 2z https://example.com/notes"],
+    ["x = y + z", "X = Y + Z https://example.com/notes"],
+    ["x = y + z", "x = y + z, qui la dimostrazione completa: https://example.com/notes"],
+    ["y = 2x + 1", "y = 3x + 1 https://example.com/notes"],
+    ["18:30", "18:45 https://example.com/room"],
+    ["500", "500 euro, scrivi a @some_seller"],
+  ])("does not read a corrected formula or number as a replacement: %s -> %s", (original, edited) => {
+    expect(isRewrittenMessage(original, edited)).toBe(false)
+  })
+
+  it.each([
+    ["x", "https://example.com/offer"],
+    ["x", "guadagna subito, scrivi a @x_money"],
+    ["x = y + z", "guadagna subito soldi facili da casa"],
+    ["1", "guadagna 1 milione subito da casa"],
+    ["500", "https://example.com/offer"],
+    [".", "https://example.com/offer"],
+  ])("detects new content in place of a message without words: %s -> %s", (original, edited) => {
+    expect(isRewrittenMessage(original, edited)).toBe(true)
   })
 
   it("flags a harmless message edited into a lure, however old the account is", () => {

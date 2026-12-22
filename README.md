@@ -80,9 +80,9 @@ existing BanAll and UnbanAll audit history, so previously banned targets work im
 Quarantined messages create an action-required review with `Confirm BanAll` and `Release` buttons. The guard forwards
 the message to that topic before deleting it, then replies to it with a card that explains, without detector jargon,
 who wrote it and where, what it says, what it said before an edit, and why it was flagged. For text in a non-Latin
-script, `Translate` opens Google Translate; the text leaves Telegram only when a moderator presses it. The decision and
-its author are added to the card. If the mute or the card fails after the message was deleted, the forwarded copy stays in
-the topic without a card.
+script, `Translate` opens Google Translate; the text leaves Telegram only when someone reading the topic presses it. The
+decision and its author are added to the card. If the mute or the card fails after the message was deleted, the
+forwarded copy stays in the topic without a card.
 
 The first quarantine mutes the account for ten minutes. If the account offends again in the same chat while its review
 is undecided, it is muted for one day and a new card, with the attempt count, replaces the previous one.

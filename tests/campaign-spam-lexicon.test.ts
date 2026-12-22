@@ -4,7 +4,13 @@ import { compactCampaignText, matchCampaignTopics } from "@/middlewares/campaign
 describe("campaign lexicon", () => {
   it("removes handles, links, and the separators inserted between characters", () => {
     expect(compactCampaignText("線·下.可.查·正·品 @some_handle https://t.me/x")).toBe("線下可查正品")
-    expect(compactCampaignText("１8*p m 仅需5K.。")).toBe("18pm仅需5k")
+    expect(compactCampaignText("１8*p m 仅需5K.。")).toBe("18pm仅需5K")
+  })
+
+  it("tells the letters of a figure from the start of a word before dropping the spaces", () => {
+    expect(compactCampaignText("日赚5k usdt")).toBe("日赚5Kusdt")
+    expect(compactCampaignText("9 Q o o USDT")).toBe("9QOOusdt")
+    expect(compactCampaignText("周5 ooh 5km 5 kg")).toBe("周5ooh5km5kg")
   })
 
   it.each([
@@ -23,6 +29,9 @@ describe("campaign lexicon", () => {
     ["白资换赌姿，无套路 @some_handle", "gambling"],
     ["演员来六竡壹天", "paid_groups"],
     ["徕收歀一天9Qoo", "money_mule"],
+    ["日赚5k usdt", "easy_money"],
+    ["没事来加群9qoo", "paid_groups"],
+    ["没事来加群8ooo", "paid_groups"],
     ["·線·下·可·查·正·品·保·真", "cheap_phones"],
     ["开飞机会员", "accounts"],
     ["抖音代刷 一天9千", "live_gifts"],
@@ -88,8 +97,15 @@ describe("campaign lexicon", () => {
     "没事的话来加群讨论MacBook",
     "没事的话周5来加群ok",
     "没事的话来加群 3 o 4",
+    "没事的话周5 ooh来加群",
+    "没事的话一起跑5km，来加群",
   ])("does not treat ordinary student conversation as a lure: %s", (text) => {
     expect(matchCampaignTopics(text).isLure).toBe(false)
+  })
+
+  it("recognizes a disguised figure followed by a separate Latin word", () => {
+    expect(matchCampaignTopics("赚5ooo usdt")).toMatchObject({ topics: ["easy_money"], promisesEarnings: true })
+    expect(matchCampaignTopics("赚几km").promisesEarnings).toBe(false)
   })
 
   it("ignores text without Han characters", () => {

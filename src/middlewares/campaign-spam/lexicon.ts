@@ -47,14 +47,17 @@ const ORDINARY_CONTINUATIONS: Partial<Record<keyof typeof VARIANTS, string>> = {
 
 const DIGIT = "\\d〇零一二三四五六七八九十两兩几幾数壹贰貳叁參肆伍陆陸柒捌玖拾"
 const THOUSAND = "千仟钎汘阡竏万萬"
-/** Figures often end in Latin letters, which must not be the start of a word: `5km`, `周5 ooh`. */
-const WORD_END = "(?!\\p{Script=Latin})"
+/**
+ * The Latin letters of a figure: `5k`, `7qoo`, `9 o o`. They must not start a word (`5km`, `周5 ooh`), which only the
+ * spaces can tell, so they are found before the spaces are dropped and written in upper case for the patterns below.
+ */
+const FIGURE_LETTERS_PATTERN = new RegExp(`(?<=[${DIGIT}])(?:[^\\p{L}\\p{N}]*[koq0])+(?!\\p{Script=Latin})`, "gu")
 /** A payment-like figure: 六百, 7qoo, 陆佰, 5k, 八ooo. */
-const AMOUNT = `(?:[${DIGIT}]+(?:[百佰栢絔粨竡${THOUSAND}张章]|k${WORD_END})|[${DIGIT}][oq0]{2,}${WORD_END}|[${DIGIT}]\\d{2,})`
+const AMOUNT = `(?:[${DIGIT}]+[百佰栢絔粨竡${THOUSAND}张章K]|[${DIGIT}][OQ0]{2,}|[${DIGIT}]\\d{2,})`
 /** A figure nobody quotes for a day's rent or parking: 九仟, 好几k, 9qoo. */
-const LARGE_AMOUNT = `(?:好?[${DIGIT}](?:[${THOUSAND}]|k${WORD_END})|[${DIGIT}]\\d?[oq]{2,}${WORD_END})`
-/** A figure spelled to dodge filters, whatever its size: 六竡, 伍佰, 8oo. One letter is not enough: `3 o 4`. */
-const DISGUISED_AMOUNT = `(?:[${DIGIT}][佰栢絔粨竡仟钎汘阡竏]|[${DIGIT}]\\d?[oq][oq0]${WORD_END})`
+const LARGE_AMOUNT = `(?:好?[${DIGIT}][${THOUSAND}K]|[${DIGIT}]\\d?[OQ]{2,})`
+/** A figure spelled to dodge filters, whatever its size: 六竡, 伍佰, 8oo, 9qoo. One letter is not enough: `3 o 4`. */
+const DISGUISED_AMOUNT = `(?:[${DIGIT}][佰栢絔粨竡仟钎汘阡竏]|[${DIGIT}]\\d?[OQ][OQ0]+)`
 
 /** Expands `{来}` to every known variant, and `{amount}`, `{large}`, and `{disguised}` to payment-like figures. */
 function pattern(...alternatives: string[]): RegExp {
@@ -133,8 +136,8 @@ const TOPIC_PATTERNS: Record<CampaignTopic, { strong?: RegExp; weak?: RegExp }> 
       "(?:收益|{日}(?:入|{赚})|轻松|带走).{0,3}[四五六]位[数數]|[四五六]位[数數]收益",
       "(?:(?<![今昨明生节節]){日}入|{日}{赚}).{0,2}(?:{amount}|过万|[⑥-⑨])",
       "{赚}{米}",
-      `(?:{一}{单}|{一}{日}|{一}天|每日|每天).{0,4}[${DIGIT}]\\d?[oq]{2,}\\+?$`,
-      `{一}{单}.{0,2}{赚}(?:{amount}|几[百佰k${THOUSAND}])`,
+      `(?:{一}{单}|{一}{日}|{一}天|每日|每天).{0,4}[${DIGIT}]\\d?[OQ]{2,}$`,
+      `{一}{单}.{0,2}{赚}(?:{amount}|几[百佰K${THOUSAND}])`,
       "(?:做事|兼{职}).{0,2}看{我}",
       "轻松{日}?{赚}(?:{amount}|几)|轻松(?:带走|破){amount}",
       "小白包教|零风控|秒核销|兼[吱织]"
@@ -143,7 +146,7 @@ const TOPIC_PATTERNS: Record<CampaignTopic, { strong?: RegExp; weak?: RegExp }> 
       "{日}(?:入|{赚}|{结}|薪|新)|当天{结}算",
       "(?:天|时|時|每{日}).{0,4}{amount}|{amount}.{0,2}(?:{一}?天|{一}{日})",
       "{赚}.{0,2}{amount}|{赚}(?:点|些|钱|錢|几)|带走{amount}|(?:给|給|挣)(?:到)?{amount}",
-      "{一}?个(?:二十|2[0o])|(?:二十|2[0o]){一}?个",
+      "{一}?个(?:二十|2[0O])|(?:二十|2[0O]){一}?个",
       "[四五六]位[数數]|兼{职}|新手也能|小白可做|无套路|不用押金"
     ),
   },
@@ -152,8 +155,8 @@ const TOPIC_PATTERNS: Record<CampaignTopic, { strong?: RegExp; weak?: RegExp }> 
       "[线線]下可查正品|正品.{0,2}[线線]下可查",
       "出(?:正品)?水果{机}|正品水果{机}|水果{机}.{0,3}(?:搞|[仅僅只需])",
       "1\\d水果.{0,2}[仅僅只需搞]",
-      "(?<!iphone)(?<!苹果)1\\d(?:pro)?p?m(?:ax)?.{0,3}(?:[仅僅只需]|入手|搞).{0,2}\\dk",
-      "{一}[台臺]搞\\d+k"
+      "(?<!iphone)(?<!苹果)1\\d(?:pro)?p?m(?:ax)?.{0,3}(?:[仅僅只需]|入手|搞).{0,2}\\dK",
+      "{一}[台臺]搞\\d+K"
     ),
   },
   gambling: {
@@ -197,17 +200,21 @@ const TOPIC_PATTERNS: Record<CampaignTopic, { strong?: RegExp; weak?: RegExp }> 
 /** Money offered to the reader, as opposed to a price, a wage, or a quantity. */
 const EARNINGS_PROMISE_PATTERN = pattern(
   "(?<![今昨明生节節]){日}入(?![夜场場])|{日}(?:{赚}|{结}|整)",
-  `{赚}.{0,2}(?:{amount}|几[百佰k${THOUSAND}])|{赚}(?:点|些|钱|錢)`,
+  `{赚}.{0,2}(?:{amount}|几[百佰K${THOUSAND}])|{赚}(?:点|些|钱|錢)`,
   "带走{amount}|不用押金|无套路",
-  "{disguised}|壹个?(?:二十|2[0o])|(?:二十|2[0o])壹个"
+  "{disguised}|壹个?(?:二十|2[0O])|(?:二十|2[0O])壹个"
 )
 
-/** Drops handles, links, spaces, and the separators campaigns insert between characters (`正·品·保·真`). */
+/**
+ * Drops handles, links, spaces, and the separators campaigns insert between characters (`正·品·保·真`). Everything is
+ * lower case, except the letters that belong to a figure.
+ */
 export function compactCampaignText(text: string): string {
   return text
     .normalize("NFKC")
     .replace(MENTION_OR_URL_PATTERN, "")
     .toLowerCase()
+    .replace(FIGURE_LETTERS_PATTERN, (letters) => letters.toUpperCase())
     .replace(NOT_LETTER_OR_NUMBER_PATTERN, "")
 }
 
