@@ -10,6 +10,7 @@ import {
   profileFingerprint,
 } from "./classifier"
 import type { CampaignSpamConfig } from "./config"
+import type { CampaignMessageSuspicion } from "./suspicion"
 
 export const CAMPAIGN_REPUTATION_KEY_PREFIX = "moderation:campaign:v2"
 export const CAMPAIGN_REVIEW_RETENTION_SECONDS = 365 * 86_400
@@ -157,10 +158,13 @@ export type CampaignOpenReview = {
   cardMessageId: number
   attempts: number
   firstAttemptAt: number
+  /** The highest level reached so far; absent on reviews opened before levels were stored. */
+  suspicion?: CampaignMessageSuspicion
 }
 
 export type CampaignReleaseResult = "released" | "stale" | "not_released"
-export type CampaignPendingState = "first_post" | "review"
+/** `review` is read-only and `supervised` text-only; both last until a moderator decides. */
+export type CampaignPendingState = "first_post" | "review" | "supervised"
 
 export class CampaignActorOperationBusyError extends Error {
   constructor() {
@@ -796,7 +800,9 @@ export class CampaignReputation {
       keys: [currentReviewKey, this.openReviewKey(chatId, actorId)],
       arguments: [
         fingerprint,
-        [openReview.cardMessageId, openReview.attempts, openReview.firstAttemptAt].join(":"),
+        [openReview.cardMessageId, openReview.attempts, openReview.firstAttemptAt, openReview.suspicion ?? ""].join(
+          ":"
+        ),
         String(CAMPAIGN_REVIEW_RETENTION_SECONDS),
       ],
     })
@@ -817,9 +823,15 @@ export class CampaignReputation {
   private async openReviewUnlocked(chatId: number, actorId: number): Promise<CampaignOpenReview | null> {
     const stored = await this.client.get(this.openReviewKey(chatId, actorId))
     if (stored === null) return null
+    const [suspicion] = stored.split(":").slice(3)
     const [cardMessageId, attempts, firstAttemptAt] = stored.split(":").map(Number)
     if (!cardMessageId || !attempts || !firstAttemptAt) return null
-    return { cardMessageId, attempts, firstAttemptAt }
+    return {
+      cardMessageId,
+      attempts,
+      firstAttemptAt,
+      ...(suspicion === "high" || suspicion === "medium" ? { suspicion } : {}),
+    }
   }
 
   /** Claims a short decision lease unless this review already completed. */
@@ -885,7 +897,7 @@ export class CampaignReputation {
   async pendingState(chatId: number, actorId: number): Promise<CampaignPendingState | null> {
     const state = await this.client.get(this.pendingKey(chatId, actorId))
     if (state === null) return null
-    return state === "review" ? "review" : "first_post"
+    return state === "review" || state === "supervised" ? state : "first_post"
   }
 
   /** Clears the first-post marker after release or a failed restriction. */

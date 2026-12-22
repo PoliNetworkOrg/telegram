@@ -84,8 +84,16 @@ script, `Translate` opens Google Translate; the text leaves Telegram only when s
 decision and its author are added to the card. If the mute or the card fails after the message was deleted, the
 forwarded copy stays in the topic without a card.
 
-The first quarantine mutes the account for ten minutes. If the account offends again in the same chat while its review
-is undecided, it is muted for one day and a new card, with the attempt count, replaces the previous one.
+The card shows a suspicion level, defined in `src/middlewares/campaign-spam/suspicion.ts`, that also decides the mute:
+
+| Level | When | First mute | Repeated while undecided |
+| --- | --- | --- | --- |
+| High | A match with confirmed spam, the same text from several accounts, two strong signals, or one from a new member | 6 hours | 2 days |
+| Medium | One strong signal from an established member, or only weak ones | 15 minutes | 2 hours |
+| Low | Joins only: the display name matches fewer than three confirmed campaign accounts | None: text-only, every message checked | - |
+
+A repeated offence in the same chat sends a new card, with the attempt count, that replaces the previous one. The level
+of an undecided review can rise but never drops. Joins above Low stay read-only until a moderator decides.
 
 Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
 message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also ban
@@ -101,9 +109,9 @@ The bot needs `can_invite_users` and `can_restrict_members` in every managed
 group. The bot gives ordinary requested and direct joins text-only permissions. An
 ordinary first-post restriction lasts for up to seven days and is removed after the first allowed message, so waiting
 beyond the freshness window does not bypass first-post review. The gate declines exact campaign user IDs and exact
-display-name fingerprints repeated by three confirmed campaign accounts. A partial exact match or a no-username
-profile containing several campaign markers stays read-only for moderator review; one benign post and the ordinary
-timeout cannot clear that review hold. Names that many people share, such as `A`, `gg`, or a single first name, never
+display-name fingerprints repeated by three confirmed campaign accounts. A no-username profile containing several
+campaign markers stays read-only for moderator review; a partial exact match may write text only. One benign post and
+the ordinary timeout cannot clear either review hold. Names that many people share, such as `A`, `gg`, or a single first name, never
 count as a match. Review permissions, callback data, pending state, and replay protection share a
 bounded 365-day lifecycle. If the review item cannot be delivered, the account falls back to the ordinary first-post
 path. Profile metadata alone never triggers an automatic decline.

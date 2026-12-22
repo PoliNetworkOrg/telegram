@@ -21,7 +21,7 @@ vi.mock("@/backend", () => {
   }
   return { serviceBackend: client, backendFor: () => client }
 })
-vi.mock("@/modules", () => ({ modules: {} }))
+vi.mock("@/modules", () => ({ modules: { get: () => ({ actionRequired: vi.fn(async () => 71) }) } }))
 vi.mock("@/modules/moderation", () => ({ Moderation: {} }))
 vi.mock("@/modules/telemetry", async () => import("@/modules/telemetry/middleware"))
 vi.mock("@/middlewares/campaign-spam/review", () => ({ campaignSpamReviewKeyboard: vi.fn() }))
@@ -90,6 +90,32 @@ describe("always-active campaign join gate", () => {
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({ actorId: user.id, pendingState: "first_post" }),
       "[CampaignSpam] Join approved and restricted"
+    )
+  })
+
+  it.each([
+    { profile: { profileAuthors: 1 }, pendingState: "supervised", canWrite: true },
+    { profile: { riskyProfile: true }, pendingState: "review", canWrite: false },
+  ])("holds a reviewed profile as $pendingState", async ({ profile, pendingState, canWrite }) => {
+    const ctx = joinContext()
+    vi.spyOn(ctx.api, "getChat").mockResolvedValue({} as never)
+    vi.mocked(campaignSpamReputation.inspectJoin).mockResolvedValue({
+      deniedUser: false,
+      confirmedProfile: false,
+      profileAuthors: 0,
+      riskyProfile: false,
+      ...profile,
+    })
+    vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
+      operation({ assertOwned: vi.fn(async () => {}), markCurrentReview: vi.fn(async () => {}) } as never)
+    )
+    await new CampaignSpamGuard().middleware()(ctx, async () => {})
+    expect(campaignSpamReputation.markPending).toHaveBeenCalledWith(chat.id, user.id, pendingState)
+    expect(ctx.api.restrictChatMember).toHaveBeenCalledExactlyOnceWith(
+      chat.id,
+      user.id,
+      expect.objectContaining({ can_send_messages: canWrite, can_send_photos: false }),
+      expect.anything()
     )
   })
 

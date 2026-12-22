@@ -43,6 +43,7 @@ import { type CampaignReviewEvidence, campaignSpamReviewCard } from "./review-ca
 import { type CampaignSpamReview, type CampaignSpamReviewDraft, createCampaignSpamReview } from "./review-payload"
 import { campaignSpamConfig } from "./runtime-config"
 import { campaignSpamReputation } from "./service"
+import { joinSuspicion, messageSuspicion } from "./suspicion"
 
 const FIRST_POST_PERMISSIONS = {
   can_send_messages: true,
@@ -61,7 +62,13 @@ const REVIEW_PERMISSIONS = {
   can_send_messages: false,
 } satisfies ChatPermissions
 
-/** Keeps review-held accounts read-only while ordinary admissions may send one text post. */
+/** A shared name proves too little to silence anyone: those accounts may write text, checked until the decision. */
+function pendingStateFor(review: CampaignSpamReview | undefined): CampaignPendingState {
+  if (!review) return "first_post"
+  return joinSuspicion(review.reasons) === "low" ? "supervised" : "review"
+}
+
+/** Keeps review-held accounts read-only while the others may send text. */
 function pendingPermissions(state: CampaignPendingState): ChatPermissions {
   return state === "review" ? REVIEW_PERMISSIONS : FIRST_POST_PERMISSIONS
 }
@@ -72,7 +79,7 @@ function pendingRestrictionOptions(state: CampaignPendingState): {
   use_independent_chat_permissions: true
 } {
   const retentionSeconds =
-    state === "review" ? CAMPAIGN_REVIEW_RETENTION_SECONDS : campaignSpamConfig.pendingMemberSeconds
+    state === "first_post" ? campaignSpamConfig.pendingMemberSeconds : CAMPAIGN_REVIEW_RETENTION_SECONDS
   return {
     until_date: Math.floor(Date.now() / 1000) + retentionSeconds,
     use_independent_chat_permissions: true,
@@ -424,9 +431,12 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         const previous = await mutations.openReview(ctx.chatId)
         const attempts = (previous?.attempts ?? 0) + 1
         const firstAttemptAt = previous?.firstAttemptAt ?? Date.now()
-        // Reviews often outlast the first short mute, so an account that comes back is held until someone decides.
+        // A milder second message must not shorten the hold of an account already rated high.
+        const suspicion =
+          previous?.suspicion === "high" ? "high" : messageSuspicion(reasons, reputation.slowDistinctAuthors)
+        // Reviews often outlast the first mute, so an account that comes back is held longer.
         const muteDuration = duration.zod.parse(
-          previous ? campaignSpamConfig.repeatQuarantineDuration : campaignSpamConfig.quarantineDuration
+          campaignSpamConfig.quarantineDurations[suspicion][previous ? "repeat" : "first"]
         )
 
         // The mute below deletes the message, and a deleted message can no longer be forwarded.
@@ -451,7 +461,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         }
 
         logger.info(
-          { actorId: ctx.from.id, chatId: ctx.chatId, duration: muteDuration.raw, attempts },
+          { actorId: ctx.from.id, chatId: ctx.chatId, suspicion, duration: muteDuration.raw, attempts },
           "[CampaignSpam] Message muted for review"
         )
         const cardMessageId = await this.queueReview(
@@ -470,6 +480,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
                 : `https://t.me/c/${stripChatId(ctx.chatId)}/${ctx.msg.message_id}`,
               edit,
             },
+            suspicion,
             attempts,
             firstAttemptAt,
             mutedUntil: muteDuration.date,
@@ -486,7 +497,12 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           return
         }
         // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
-        await mutations.markCurrentReview(ctx.chatId, review.reviewId, { cardMessageId, attempts, firstAttemptAt })
+        await mutations.markCurrentReview(ctx.chatId, review.reviewId, {
+          cardMessageId,
+          attempts,
+          firstAttemptAt,
+          suspicion,
+        })
         if (previous) await tgLogger.supersedeActionRequired(previous.cardMessageId, cardMessageId)
       })
     } catch (error) {
@@ -624,7 +640,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           reasons: [reviewReason],
         })
       : undefined
-    const pendingState: CampaignPendingState = review ? "review" : "first_post"
+    const pendingState = pendingStateFor(review)
 
     try {
       await this.reputation.runActorOperation(campaignActorFromUser(newMember.user), async (mutations) => {
@@ -752,7 +768,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           reasons: [joinClassification.reviewReason],
         })
       : undefined
-    const pendingState: CampaignPendingState = review ? "review" : "first_post"
+    const pendingState = pendingStateFor(review)
     let approved = false
 
     try {

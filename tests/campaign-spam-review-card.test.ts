@@ -124,6 +124,7 @@ describe("campaign review card", () => {
     expect(text).toContain("Promises easy daily earnings")
     expect(text).toContain("judging the profile alone")
     expect(text).toContain("Low suspicion")
+    expect(text).toContain("it can write text only")
   })
 
   it("keeps the evidence and its formatting after the decision", () => {

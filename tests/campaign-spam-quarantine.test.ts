@@ -114,26 +114,54 @@ beforeEach(() => {
 
 describe("campaign quarantine", () => {
   it("preserves the message before deleting it and shows it to moderators", async () => {
+    vi.mocked(campaignSpamReputation.inspectAndRecord).mockResolvedValue({
+      ...EMPTY_CAMPAIGN_REPUTATION,
+      freshUser: true,
+    })
     await receive({ message: { text: "来收米 @some_handle" } })
 
     expect(calls).toEqual(["preserveEvidence", "mute", "actionRequired", "markCurrentReview"])
     expect(lastCard()).toContain("来收米 @some_handle")
     expect(tgLogger.actionRequired).toHaveBeenCalledWith(expect.anything(), undefined, 70)
-    expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("10m")
+    expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("6h")
   })
 
   it("holds a returning account longer and retires its previous card", async () => {
+    vi.mocked(campaignSpamReputation.inspectAndRecord).mockResolvedValue({
+      ...EMPTY_CAMPAIGN_REPUTATION,
+      freshUser: true,
+    })
     mutations.openReview.mockResolvedValue({ cardMessageId: 60, attempts: 2, firstAttemptAt: Date.now() - 900_000 })
     await receive({ message: { text: "来收米 @some_handle" } })
 
-    expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("1d")
+    expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("2d")
     expect(lastCard()).toContain("Attempt 3")
     expect(mutations.markCurrentReview).toHaveBeenCalledWith(
       chat.id,
       expect.any(String),
-      expect.objectContaining({ cardMessageId: 71, attempts: 3 })
+      expect.objectContaining({ cardMessageId: 71, attempts: 3, suspicion: "high" })
     )
     expect(tgLogger.supersedeActionRequired).toHaveBeenCalledWith(60, 71)
+  })
+
+  it("mutes an established member briefly for a single strong signal", async () => {
+    const firstAttempt = { cardMessageId: 60, attempts: 1, firstAttemptAt: Date.now() }
+    const lastMute = () => vi.mocked(Moderation.mute).mock.calls.at(-1)?.[3]?.raw
+
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBe("15m")
+    expect(lastCard()).toContain("Medium suspicion")
+
+    mutations.openReview.mockResolvedValue({ ...firstAttempt, suspicion: "medium" })
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBe("2h")
+    expect(lastCard()).toContain("Medium suspicion")
+
+    // The level of an undecided review never drops, so a milder message cannot shorten the mute.
+    mutations.openReview.mockResolvedValue({ ...firstAttempt, suspicion: "high" })
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBe("2d")
+    expect(lastCard()).toContain("High suspicion")
   })
 
   it("keeps the previous card decidable when the new one cannot be delivered", async () => {

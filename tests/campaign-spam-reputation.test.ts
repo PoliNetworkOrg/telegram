@@ -290,8 +290,10 @@ class MemoryRedis implements CampaignRedis {
 
 const config: CampaignSpamConfig = {
   fingerprintSecret: CAMPAIGN_TEST_SECRET,
-  quarantineDuration: "10m",
-  repeatQuarantineDuration: "1d",
+  quarantineDurations: {
+    high: { first: "6h", repeat: "2d" },
+    medium: { first: "15m", repeat: "2h" },
+  },
   burstWindowSeconds: 600,
   burstAuthorThreshold: 3,
   burstChatThreshold: 2,
@@ -408,7 +410,7 @@ describe("campaign reputation", () => {
 
   it("groups repeated attempts until the review is decided", async () => {
     const actor = { id: 7, firstName: "Repeated Sender" }
-    const open = { cardMessageId: 55, attempts: 2, firstAttemptAt: now }
+    const open = { cardMessageId: 55, attempts: 2, firstAttemptAt: now, suspicion: "medium" as const }
 
     await reputation.runActorOperation(actor, async (mutations) => {
       expect(await mutations.openReview(-1001)).toBeNull()
@@ -426,7 +428,7 @@ describe("campaign reputation", () => {
   it("never separates a review from its attempts when Redis fails", async () => {
     const actor = { id: 7, firstName: "Repeated Sender" }
     const first = { cardMessageId: 55, attempts: 1, firstAttemptAt: now }
-    const second = { cardMessageId: 56, attempts: 2, firstAttemptAt: now }
+    const second = { cardMessageId: 56, attempts: 2, firstAttemptAt: now, suspicion: "high" as const }
     const evaluate = client.eval.bind(client)
     const failOnce = (name: string) => {
       client.eval = async (script, options) => {
@@ -805,12 +807,16 @@ describe("campaign reputation", () => {
     expect(await reputation.pendingState(-1001, 7)).toBe("first_post")
     await reputation.markPending(-1001, 7, "review")
     expect(await reputation.pendingState(-1001, 7)).toBe("review")
+    await reputation.markPending(-1001, 7, "supervised")
+    now += (config.pendingMemberSeconds + 1) * 1000
+    expect(await reputation.pendingState(-1001, 7)).toBe("supervised")
     await reputation.clearPending(-1001, 7)
     expect(await reputation.pendingState(-1001, 7)).toBeNull()
   })
 
   it("keeps reviewed profiles restricted after a benign first post", () => {
     expect(shouldAutoReleasePendingMember("review", true)).toBe(false)
+    expect(shouldAutoReleasePendingMember("supervised", true)).toBe(false)
     expect(shouldAutoReleasePendingMember("first_post", true)).toBe(true)
     expect(shouldAutoReleasePendingMember("first_post", false)).toBe(false)
   })

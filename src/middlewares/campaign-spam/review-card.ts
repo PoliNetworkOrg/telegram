@@ -4,6 +4,7 @@ import { fmtDate } from "@/utils/format"
 import type { CampaignSpamReason } from "./classifier"
 import { type CampaignTopic, matchCampaignTopics } from "./lexicon"
 import type { CampaignSpamReviewDraft } from "./review-payload"
+import { type CampaignSuspicion, joinSuspicion, messageSuspicion } from "./suspicion"
 
 /** Together these keep the longest possible card, decision included, within Telegram's 4096 characters. */
 const MAX_MESSAGE_CHARACTERS = 500
@@ -29,6 +30,8 @@ export type CampaignReviewEvidence = {
     undeletedUrl?: string
     edit?: { originalText: string | null; secondsAfterPost: number }
   }
+  /** The level that decided the mute; without it the card rates the reasons itself. */
+  suspicion?: CampaignSuspicion
   attempts?: number
   firstAttemptAt?: number
   mutedUntil?: Date
@@ -56,35 +59,10 @@ const TOPIC_DESCRIPTIONS: Record<CampaignTopic, string> = {
   adult: "Advertises sexual encounters",
 }
 
-type Suspicion = "high" | "medium" | "low"
-
-const SUSPICION_LABELS: Record<Suspicion, string> = {
+const SUSPICION_LABELS: Record<CampaignSuspicion, string> = {
   high: "🔴 High suspicion",
   medium: "🟠 Medium suspicion",
   low: "🟡 Low suspicion: a shared name proves little on its own",
-}
-
-const HIGH_SUSPICION_REASONS: ReadonlySet<CampaignSpamReason> = new Set<CampaignSpamReason>([
-  "auto_reply",
-  "campaign_lure",
-  "campaign_profile",
-  "confirmed_profile",
-  "confirmed_signature",
-  "denied_user",
-  "edited_into_spam",
-  "global_burst",
-  "known_button_domain",
-  "known_handle",
-  "known_via_bot",
-  "obfuscated_amount",
-  "obfuscated_text",
-  "slow_flood",
-])
-
-function suspicionOf(reasons: readonly CampaignSpamReason[], evidence: CampaignReviewEvidence): Suspicion {
-  if (reasons.some((reason) => HIGH_SUSPICION_REASONS.has(reason))) return "high"
-  if ((evidence.attempts ?? 1) > 1 || (evidence.distinctAuthors ?? 1) > 1) return "high"
-  return reasons.every((reason) => reason === "partial_profile") ? "low" : "medium"
 }
 
 /** Counts UTF-16 units like Telegram does, so emoji cannot push a card past the message size limit. */
@@ -225,7 +203,14 @@ function formatMessage(message: NonNullable<CampaignReviewEvidence["message"]>):
   return lines
 }
 
-function formatStatus({ message, mutedUntil }: CampaignReviewEvidence): FormattedString[] {
+function formatStatus(
+  { message, mutedUntil }: CampaignReviewEvidence,
+  suspicion: CampaignSuspicion
+): FormattedString[] {
+  if (!message && suspicion === "low")
+    return [
+      fmt`👀 ${bold("Now:")} it can write text only, and every message is checked, until you decide. It has not written anything yet, so you are judging the profile alone.`,
+    ]
   if (!message)
     return [
       fmt`🔒 ${bold("Now:")} it can read but not write until you decide. It has not written anything yet, so you are judging the profile alone.`,
@@ -249,7 +234,9 @@ export function campaignSpamReviewCard(
 ): FormattedString {
   const { message } = evidence
   const attempts = evidence.attempts ?? 1
-  const suspicion = SUSPICION_LABELS[suspicionOf(review.reasons, evidence)]
+  const suspicion =
+    evidence.suspicion ??
+    (message ? messageSuspicion(review.reasons, evidence.distinctAuthors) : joinSuspicion(review.reasons))
   const reasons = new Set(review.reasons.map((reason) => describeReason(reason, review, evidence)))
   if (!message && profileTopics(review.target).length > 0) reasons.add(profileDescription(review.target))
   if (evidence.distinctAuthors && evidence.distinctAuthors > 1)
@@ -260,7 +247,7 @@ export function campaignSpamReviewCard(
   const sections: (FormattedString | string)[][] = [
     [
       bold(message ? "🕵️ Possible spam bot: decision needed" : "🕵️ Suspicious new member: decision needed"),
-      suspicion,
+      SUSPICION_LABELS[suspicion],
       ...(attempts > 1
         ? [
             fmt`🔁 ${bold(`Attempt ${attempts}`)} in this group${evidence.firstAttemptAt ? ` since ${fmtDate(new Date(evidence.firstAttemptAt))}` : ""}`,
@@ -282,9 +269,9 @@ export function campaignSpamReviewCard(
       ])
   }
   sections.push([fmt`🚩 ${bold("Why it was flagged:")}`, ...[...reasons].map((reason) => `• ${reason}`)])
-  sections.push(formatStatus(evidence), [
+  sections.push(formatStatus(evidence, suspicion), [
     fmt`${bold("Confirm BanAll")}: bans the account from every group and teaches the filter to recognize it.`,
-    fmt`${bold("Release")}: lets the account write again. Its next messages are still checked${message && !message.undeletedUrl ? "; the deleted one is not restored" : ""}.`,
+    fmt`${bold("Release")}: lifts the restrictions. Its next messages are still checked${message && !message.undeletedUrl ? "; the deleted one is not restored" : ""}.`,
   ])
 
   return joinLines(sections.flatMap((lines, index) => (index === 0 ? lines : ["", ...lines])))
