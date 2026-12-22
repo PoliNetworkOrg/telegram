@@ -1,4 +1,4 @@
-import { InlineKeyboard } from "grammy"
+import { GrammyError, InlineKeyboard } from "grammy"
 import type { Message } from "grammy/types"
 import { describe, expect, it, vi } from "vitest"
 import { ModuleCoordinator } from "@/lib/modules"
@@ -18,7 +18,10 @@ vi.hoisted(() => {
 vi.mock("@/backend", () => ({ serviceBackend: {}, backendAs: vi.fn(), backendFor: vi.fn() }))
 
 vi.mock("@/lib/redis-fallback-adapter", () => ({
-  RedisFallbackAdapter: class {},
+  RedisFallbackAdapter: class {
+    has = async () => false
+    write = async () => {}
+  },
 }))
 vi.mock("@/modules", () => ({ modules: {} }))
 vi.mock("@/redis", () => ({ redis: {} }))
@@ -109,5 +112,95 @@ describe("TgLogger action-required items", () => {
     expect(editMessageReplyMarkup).toHaveBeenCalledWith(-1000000000099, 60, {
       reply_markup: { inline_keyboard: [[expect.objectContaining({ url: "https://t.me/c/99/10/71" })]] },
     })
+  })
+})
+
+describe("TgLogger messages that cannot be forwarded", () => {
+  const moderator = { id: 1, is_bot: false, first_name: "Moderator" }
+  const message = {
+    message_id: 5,
+    date: 1,
+    chat: { id: -1001, type: "supergroup", title: "Test group" },
+    from: { id: 42, is_bot: false, first_name: "Target" },
+  } as Message
+
+  const UNFORWARDABLE = [
+    "Bad Request: messages can't be forwarded",
+    "Bad Request: message has protected content and can't be forwarded",
+  ]
+
+  /** Refuses to forward from every chat but `forwardableChatId`. */
+  async function loggerRefusingForwards(description: string, forwardableChatId?: number) {
+    let lastMessageId = 70
+    const forwardMessages = vi.fn(async (_toChatId: number, fromChatId: number, messageIds: number[]) => {
+      if (fromChatId === forwardableChatId) return messageIds.map(() => ({ message_id: ++lastMessageId }))
+      throw new GrammyError("refused", { ok: false, error_code: 400, description }, "forwardMessages", {})
+    })
+    const sendMessage = vi.fn(async (_chatId: number, _text: string) => ({ message_id: ++lastMessageId }))
+    const deleteMessage = vi.fn().mockResolvedValue(true)
+    const tgLogger = new TgLogger(-1000000000099, {
+      actionRequired: 10,
+      adminActions: 5,
+      autoModeration: 7,
+      banAll: 13,
+      deletedMessages: 130,
+      exceptions: 3,
+      grants: 402,
+      groupManagement: 33,
+    })
+    const coordinator = new ModuleCoordinator({ tgLogger }, async () => {
+      return {
+        api: { forwardMessages, sendMessage, deleteMessage, getChat: async () => ({}) },
+        botInfo: { id: 7, is_bot: true, first_name: "Bot", username: "test_bot" },
+      } as unknown as ModuleShared
+    })
+    await coordinator.ready()
+    return { tgLogger, sendMessage, deleteMessage }
+  }
+
+  it.each(UNFORWARDABLE)("lets a moderator delete them and logs that there is no copy (%s)", async (description) => {
+    const { tgLogger, sendMessage, deleteMessage } = await loggerRefusingForwards(description)
+
+    await expect(tgLogger.preDelete([message], "test", moderator)).resolves.toEqual({
+      count: 1,
+      logMessageIds: [71, 72],
+      link: "https://t.me/c/99/130/71",
+    })
+    expect(sendMessage).toHaveBeenCalledTimes(2)
+    expect(sendMessage.mock.calls[1][1]).toContain("1 message\\(s\\) without a copy")
+    expect(deleteMessage).not.toHaveBeenCalled()
+  })
+
+  it("counts both kinds in an automatic deletion across chats", async () => {
+    const { tgLogger } = await loggerRefusingForwards(UNFORWARDABLE[0], -1002)
+    const forwardable = { ...message, chat: { ...message.chat, id: -1002 } } as Message
+
+    await expect(tgLogger.preDelete([message, forwardable], "test")).resolves.toEqual({
+      count: 2,
+      logMessageIds: [71, 72, 73],
+      link: "https://t.me/c/99/130/71",
+    })
+  })
+
+  it.each(UNFORWARDABLE)("does not report them as an exception (%s)", async (description) => {
+    const { tgLogger, sendMessage } = await loggerRefusingForwards(description)
+
+    await expect(tgLogger.preserveEvidence(message)).resolves.toBeNull()
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it("tells moderators why a report has no copy", async () => {
+    const { tgLogger, sendMessage } = await loggerRefusingForwards(UNFORWARDABLE[0])
+
+    await expect(tgLogger.report(message, moderator)).resolves.toBe("SENT")
+    expect(sendMessage).toHaveBeenCalledTimes(2)
+    expect(sendMessage.mock.calls[1][1]).toContain("without a copy")
+  })
+
+  it("still treats a message that no longer exists as not found", async () => {
+    const { tgLogger, deleteMessage } = await loggerRefusingForwards("Bad Request: message to forward not found")
+
+    await expect(tgLogger.preDelete([message], "test", moderator)).resolves.toBeNull()
+    expect(deleteMessage).toHaveBeenCalledWith(-1000000000099, 71)
   })
 })
