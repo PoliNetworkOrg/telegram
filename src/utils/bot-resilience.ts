@@ -20,7 +20,7 @@ const READ_RETRY_DELAY_MS = 500
 const READ_RETRY_MAX_ELAPSED_MS = 5_000
 
 /**
- * The code of the network failure behind an HttpError (e.g. `ECONNRESET`).
+ * The kind of network failure behind an HttpError (e.g. `ECONNRESET`, or `timeout` for a hung request).
  * Report this rather than the underlying message, which is not meant to be shared.
  */
 export function networkErrorCode(error: HttpError): string | undefined {
@@ -28,6 +28,8 @@ export function networkErrorCode(error: HttpError): string | undefined {
   if (typeof cause !== "object" || cause === null) return undefined
   if ("code" in cause && typeof cause.code === "string") return cause.code
   if ("type" in cause && typeof cause.type === "string") return cause.type
+  // grammY's own timeout is a plain error, recognizable only by its message
+  if (cause instanceof Error && cause.message.includes("timed out after")) return "timeout"
   return undefined
 }
 
@@ -36,17 +38,25 @@ export function networkErrorCode(error: HttpError): string | undefined {
  * its HttpError retries are unbounded. Writes are not repeated: Telegram may have applied them before the failure.
  * `getUpdates` is excluded too, the runner has its own retries.
  */
-export function retryReadsOnNetworkError(delayMs = READ_RETRY_DELAY_MS): Transformer {
+export function retryReadsOnNetworkError({
+  delayMs = READ_RETRY_DELAY_MS,
+  maxElapsedMs = READ_RETRY_MAX_ELAPSED_MS,
+} = {}): Transformer {
   return async (prev, method, payload, signal) => {
     const startedAt = Date.now()
     try {
       return await prev(method, payload, signal)
     } catch (error) {
       const isRead = method.startsWith("get") && method !== "getUpdates"
-      const failedFast = Date.now() - startedAt <= READ_RETRY_MAX_ELAPSED_MS
-      if (!(error instanceof HttpError) || !isRead || !failedFast || signal?.aborted) throw error
+      if (!(error instanceof HttpError) || !isRead || signal?.aborted) throw error
 
-      logger.warn({ method, code: networkErrorCode(error) }, "[TG API] read failed on the network, retrying once")
+      const failure = { method, code: networkErrorCode(error), elapsedMs: Date.now() - startedAt }
+      if (failure.elapsedMs > maxElapsedMs) {
+        logger.warn(failure, "[TG API] read failed on the network, too slowly to retry it")
+        throw error
+      }
+
+      logger.warn(failure, "[TG API] read failed on the network, retrying once")
       await wait(delayMs)
       return await prev(method, payload, signal)
     }
