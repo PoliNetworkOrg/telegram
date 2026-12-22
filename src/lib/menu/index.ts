@@ -252,7 +252,7 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
    *
    * Presses run like database transactions: two actions on the same target never overlap, even from different
    * buttons, messages or menus, and each one finds the data left by the previous ones. A callback that settles the
-   * matter must return `deleteData`, so that a press already waiting in the queue does nothing.
+   * matter must return `deleteData`, or record it in `newData`, so that a press already waiting in the queue knows.
    *
    * @typeParam T - The type of the data associated with each menu instance.
    * @param id - A unique identifier for the menu, used to generate a hash for distinguishing different menus.

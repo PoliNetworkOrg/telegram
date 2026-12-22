@@ -9,6 +9,7 @@ import { logger } from "@/logger"
 import { MessageUserStorage } from "@/middlewares/message-user-storage"
 import { duration } from "@/utils/duration"
 import type { ModuleShared } from "@/utils/types"
+import { changeMember } from "./moderation/member-status"
 import { IdempotentPosts, postRegulation } from "./post-regulation"
 import type { TgLogger } from "./tg-logger"
 import type { GrantActor } from "./tg-logger/types"
@@ -93,10 +94,11 @@ export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger }
     })
 
     this.io.on("ban", async ({ chatId, userId, durationInSeconds }, cb) => {
-      const error = await this.shared.api
-        .banChatMember(chatId, userId, {
+      const error = await changeMember(chatId, userId, () =>
+        this.shared.api.banChatMember(chatId, userId, {
           until_date: durationInSeconds ? duration.zod.parse(`${durationInSeconds}s`).timestamp_s : undefined,
         })
+      )
         .then(() => null)
         .catch((e) => JSON.stringify(e))
 

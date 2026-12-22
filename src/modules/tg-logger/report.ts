@@ -68,7 +68,31 @@ async function editReportMessage<C extends Context>(report: Report, ctx: Callbac
   }
 }
 
-const RESOLVED = { deleteData: true }
+/** The actions that can settle a report, from the weakest to the strongest. */
+const STRENGTH = { delete: 1, kick: 2, ban: 3, ban_all: 4 }
+type Sanction = keyof typeof STRENGTH
+
+/** A report as kept by its buttons. */
+type OpenReport = Report & {
+  /** The action that settled the report. A press that was already on its way still acts, but only if it is stronger. */
+  settledWith?: Sanction
+}
+
+const ALREADY_HANDLED = { feedback: "☑️ This report was already handled, or is too old" }
+
+function isSettled(report: OpenReport, sanction: Sanction): boolean {
+  return report.settledWith !== undefined && STRENGTH[report.settledWith] >= STRENGTH[sanction]
+}
+
+function settle(report: OpenReport, sanction: Sanction): { newData: OpenReport } {
+  return { newData: { ...report, settledWith: sanction } }
+}
+
+/** The reported message, unless the action that settled the report has already deleted it. */
+function messagesToDelete(report: OpenReport): Message[] | undefined {
+  return report.settledWith ? undefined : [report.message]
+}
+
 const NOT_ALLOWED = { feedback: "❌ You don't have enough permissions" }
 
 /** RFC v3 §10.2: each report-menu action needs its own permission. */
@@ -89,7 +113,7 @@ function authorizeReportAction(ctx: CallbackCtx<Context>, button: string, permis
  *
  * @param report - {@link Report}
  */
-export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
+export const reportMenu = MenuGenerator.getInstance<Context>().create<OpenReport>(
   "report-command",
   (report) => report.message.from.id,
   [
@@ -97,14 +121,16 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
       {
         text: "✅ Ignore",
         cb: async ({ data, ctx }) => {
+          if (data.settledWith) return ALREADY_HANDLED
           await editReportMessage(data, ctx, "✅ Ignore")
-          return RESOLVED
+          return { deleteData: true }
         },
       },
       {
         text: "🗑 Del",
         cb: async ({ data, ctx }) => {
           if (!(await authorizeReportAction(ctx, "del", PERMISSION.messagesDelete)).allowed) return NOT_ALLOWED
+          if (isSettled(data, "delete")) return ALREADY_HANDLED
           const res = await Moderation.deleteMessages([data.message], ctx.from, "[REPORT] resolved with delete")
           if (res.isErr())
             return {
@@ -116,7 +142,7 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
             }
 
           await editReportMessage(data, ctx, "🗑 Delete")
-          return RESOLVED
+          return settle(data, "delete")
         },
       },
     ],
@@ -126,20 +152,25 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
         cb: async ({ data, ctx }) => {
           const authorization = await authorizeReportAction(ctx, "kick", PERMISSION.moderate)
           if (!authorization.allowed) return NOT_ALLOWED
+          if (isSettled(data, "kick")) return ALREADY_HANDLED
           const res = await Moderation.kick(
             data.message.from,
             data.message.chat,
             moderatorFor(ctx.from, authorization),
-            [data.message],
+            messagesToDelete(data),
             "[REPORT] resolved with kick"
           )
+          if (res.isErr() && res.error.code === "ALREADY_BANNED") {
+            await editReportMessage(data, ctx, "👢 Kick (the user was already banned: the ban stays)")
+            return { ...settle(data, "ban"), feedback: `☑️ ${res.error.strError}` }
+          }
           if (res.isErr())
             return {
               feedback: `❌ ${res.error.strError}`,
             }
 
           await editReportMessage(data, ctx, "👢 Kick")
-          return RESOLVED
+          return settle(data, "kick")
         },
       },
       {
@@ -147,12 +178,13 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
         cb: async ({ data, ctx }) => {
           const authorization = await authorizeReportAction(ctx, "ban", PERMISSION.moderate)
           if (!authorization.allowed) return NOT_ALLOWED
+          if (isSettled(data, "ban")) return ALREADY_HANDLED
           const res = await Moderation.ban(
             data.message.from,
             data.message.chat,
             moderatorFor(ctx.from, authorization),
             null,
-            [data.message],
+            messagesToDelete(data),
             "[REPORT] resolved with ban"
           )
           if (res.isErr())
@@ -161,7 +193,7 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
             }
 
           await editReportMessage(data, ctx, "🚫 Ban")
-          return RESOLVED
+          return settle(data, "ban")
         },
       },
     ],
@@ -171,6 +203,7 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
         cb: async ({ data, ctx }) => {
           const authorization = await authorizeReportAction(ctx, "ban_all", PERMISSION.moderateGlobal)
           if (!authorization.allowed) return NOT_ALLOWED
+          if (isSettled(data, "ban_all")) return ALREADY_HANDLED
           await ctx.api.deleteMessage(data.message.chat.id, data.message.message_id).catch(() => {})
           const result = await modules.get("tgLogger").banAll(
             data.message.from,
@@ -183,10 +216,10 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
           )
           if (!result.started) return { feedback: `❌ ${result.message}` }
           await editReportMessage(data, ctx, "🚨 Start BAN ALL")
-          return RESOLVED
+          return settle(data, "ban_all")
         },
       },
     ],
   ],
-  () => ({ feedback: "☑️ This report was already handled, or is too old" })
+  () => ALREADY_HANDLED
 )

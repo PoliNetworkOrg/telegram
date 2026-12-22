@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   entries: new Map<string, unknown>(),
   banAll: vi.fn(),
   ban: vi.fn(),
+  kick: vi.fn(),
+  deleteMessages: vi.fn(),
   authorizeAction: vi.fn(),
 }))
 
@@ -17,7 +19,7 @@ vi.mock("@/backend", () => ({ backendFor: vi.fn(), backendAs: vi.fn() }))
 vi.mock("@/access", () => ({ authorizeAction: mocks.authorizeAction, PERMISSION: {} }))
 vi.mock("@/modules", () => ({ modules: { get: () => ({ banAll: mocks.banAll }) } }))
 vi.mock("@/modules/moderation", () => ({
-  Moderation: { ban: mocks.ban },
+  Moderation: { ban: mocks.ban, kick: mocks.kick, deleteMessages: mocks.deleteMessages },
   moderatorFor: (user: unknown) => ({ user, basis: "idp_permission" }),
 }))
 vi.mock("@/lib/redis-fallback-adapter", () => ({
@@ -91,6 +93,8 @@ describe("report menu", () => {
     mocks.authorizeAction.mockResolvedValue({ allowed: true, basis: "idp_permission" })
     mocks.banAll.mockResolvedValue({ started: true, message: "started" })
     mocks.ban.mockResolvedValue(ok({ messagesDeleted: true }))
+    mocks.kick.mockResolvedValue(ok({ messagesDeleted: true }))
+    mocks.deleteMessages.mockResolvedValue(ok(null))
   })
 
   it("starts one network ban when two moderators press together", async () => {
@@ -109,6 +113,54 @@ describe("report menu", () => {
     await Promise.all([press("Ignore", "Ada"), press("BAN ALL", "Bob")])
 
     expect(mocks.banAll).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { first: "Del", second: "Kick", runs: mocks.kick },
+    { first: "Del", second: "🚫 Ban", runs: mocks.ban },
+    { first: "Kick", second: "🚫 Ban", runs: mocks.ban },
+    { first: "🚫 Ban", second: "BAN ALL", runs: mocks.banAll },
+  ])("lets $second win over $first when they are pressed together", async ({ first, second, runs }) => {
+    const { press, edits } = await sendReport()
+    await Promise.all([press(first, "Ada"), press(second, "Bob")])
+
+    expect(runs).toHaveBeenCalledOnce()
+    expect(edits.at(-1)).toContain("Bob")
+  })
+
+  it.each([
+    { first: "🚫 Ban", second: "Kick", skipped: mocks.kick },
+    { first: "🚫 Ban", second: "Del", skipped: mocks.deleteMessages },
+    { first: "Kick", second: "Del", skipped: mocks.deleteMessages },
+    { first: "BAN ALL", second: "🚫 Ban", skipped: mocks.ban },
+  ])("ignores $second after a stronger $first", async ({ first, second, skipped }) => {
+    const { press, edits, answers } = await sendReport()
+    await Promise.all([press(first, "Ada"), press(second, "Bob")])
+
+    expect(skipped).not.toHaveBeenCalled()
+    expect(edits).toHaveLength(1)
+    expect(edits[0]).toContain("Ada")
+    expect(answers.at(-1)).toContain("already handled")
+  })
+
+  it("does not let Ignore reopen or rewrite a settled report", async () => {
+    const { press, edits } = await sendReport()
+    await Promise.all([press("Del", "Ada"), press("Ignore", "Bob"), press("🚫 Ban", "Cleo")])
+
+    expect(edits).toHaveLength(2)
+    expect(edits[0]).toContain("Ada")
+    expect(edits[1]).toContain("Cleo")
+  })
+
+  it("settles a report whose kick was skipped because the user is already banned", async () => {
+    mocks.kick.mockResolvedValue(err({ code: "ALREADY_BANNED", strError: "The user is already banned" }))
+    const { press, edits, answers } = await sendReport()
+    await Promise.all([press("Kick", "Ada"), press("Kick", "Bob")])
+
+    expect(mocks.kick).toHaveBeenCalledOnce()
+    expect(edits).toHaveLength(1)
+    expect(edits[0]).toContain("already banned")
+    expect(answers[0]).toBe("☑️ The user is already banned")
   })
 
   it("does not overlap the actions of two reports about the same user", async () => {

@@ -2,6 +2,7 @@ import { UnrecoverableError } from "bullmq"
 import { GrammyError } from "grammy"
 import type { ModuleShared } from "@/utils/types"
 import type { BanJobCommand, BanJobData } from "./ban-all-flow"
+import { changeMember } from "./member-status"
 
 type ExecutorApi = Pick<ModuleShared["api"], "banChatMember" | "unbanChatMember">
 
@@ -24,13 +25,12 @@ export async function executeBanAllJob(
   job: { name: BanJobCommand; data: BanJobData },
   deleteAllLastMessages: DeleteAllLastMessages
 ): Promise<void> {
+  const { chatId, targetId } = job.data
   switch (job.name) {
     case "ban": {
       const [banResult, deletionResult] = await Promise.allSettled([
-        api.banChatMember(job.data.chatId, job.data.targetId, {
-          revoke_messages: true,
-        }),
-        deleteAllLastMessages(job.data.targetId, job.data.chatId),
+        changeMember(chatId, targetId, () => api.banChatMember(chatId, targetId, { revoke_messages: true })),
+        deleteAllLastMessages(targetId, chatId),
       ])
 
       const errors: unknown[] = []
@@ -43,7 +43,7 @@ export async function executeBanAllJob(
     }
     case "unban": {
       try {
-        const success = await api.unbanChatMember(job.data.chatId, job.data.targetId)
+        const success = await changeMember(chatId, targetId, () => api.unbanChatMember(chatId, targetId))
         if (!success) throw new Error("Failed to unban user")
         return
       } catch (error) {
