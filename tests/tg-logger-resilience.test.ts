@@ -23,7 +23,8 @@ vi.mock("@/lib/redis-fallback-adapter", () => ({
     write = async () => {}
   },
 }))
-vi.mock("@/modules", () => ({ modules: {} }))
+const openItem = vi.hoisted(() => vi.fn(async (_item: unknown, _card: unknown) => {}))
+vi.mock("@/modules", () => ({ modules: { get: () => ({ open: openItem }) } }))
 vi.mock("@/redis", () => ({ redis: {} }))
 
 describe("TgLogger flood protection", () => {
@@ -195,6 +196,10 @@ describe("TgLogger messages that cannot be forwarded", () => {
     await expect(tgLogger.report(message, moderator)).resolves.toBe("SENT")
     expect(sendMessage).toHaveBeenCalledTimes(2)
     expect(sendMessage.mock.calls[1][1]).toContain("without a copy")
+    expect(openItem).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ kind: "report", target: { id: 42, name: "Target", username: null } }),
+      { messageId: 71 }
+    )
   })
 
   it("still treats a message that no longer exists as not found", async () => {

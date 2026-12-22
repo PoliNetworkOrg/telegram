@@ -22,7 +22,9 @@ vi.mock("@/backend", () => {
   return { serviceBackend: client, backendFor: () => client }
 })
 const { actionRequired } = vi.hoisted(() => ({ actionRequired: vi.fn<() => Promise<number | null>>(async () => 71) }))
-vi.mock("@/modules", () => ({ modules: { get: () => ({ actionRequired }) } }))
+vi.mock("@/modules", () => ({
+  modules: { get: (name: string) => (name === "tgLogger" ? { actionRequired } : { open: vi.fn(async () => {}) }) },
+}))
 vi.mock("@/modules/moderation", () => ({ Moderation: {} }))
 vi.mock("@/modules/telemetry", async () => import("@/modules/telemetry/middleware"))
 vi.mock("@/middlewares/campaign-spam/review", () => ({ campaignSpamReviewKeyboard: vi.fn() }))

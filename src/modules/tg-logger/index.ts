@@ -1,5 +1,6 @@
 import { GrammyError, InlineKeyboard } from "grammy"
 import type { Message, MessageEntity, User } from "grammy/types"
+import { newKeyboardId } from "@/lib/menu"
 import { Module } from "@/lib/modules"
 import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
@@ -12,8 +13,10 @@ import type { ModuleShared } from "@/utils/types"
 import { after } from "@/utils/wait"
 import { modules } from ".."
 import { BanAllQueueCapacityError } from "../moderation/ban-all-flow"
+import { findBanAllRejection } from "../moderation/ban-all-guard"
 import { type BanAllEntryPoint, isBanAllImmune } from "../moderation/ban-all-immunity"
 import type { ModerationAction, Moderator, PreDeleteResult } from "../moderation/types"
+import { grantedMessageItem, reportItem } from "../moderation-items/item"
 import { type BanAll, getBanAllText } from "./ban-all"
 import { grantCreatedMenu, grantMessageMenu } from "./grants"
 import { getReportText, type Report, reportMenu } from "./report"
@@ -23,6 +26,8 @@ type REPORT_RESULT = "SENT" | "ALREADY_SENT" | "ERROR"
 
 export type BanAllStartResult = {
   started: boolean
+  /** Not started because the target is already banned from the whole network. */
+  alreadyBanned?: boolean
   message: string
 }
 
@@ -146,13 +151,15 @@ export class TgLogger extends Module<ModuleShared> {
 
     const report: Report = { message, reporter } as Report
     const reportText = getReportText(report, invite_link)
-    const reply_markup = await reportMenu(report)
+    const itemId = newKeyboardId()
+    const reply_markup = await reportMenu(report, itemId)
     const reportMsg = await this.log(this.topics.actionRequired, reportText, {
       reply_markup,
       disable_notification: false,
     })
 
     if (!reportMsg) return "ERROR"
+    await modules.get("moderationItems").open(reportItem(itemId, report), { messageId: reportMsg.message_id })
 
     const copies = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
     if (!copies) await this.logMissingCopy(this.topics.actionRequired, 1)
@@ -262,7 +269,8 @@ export class TgLogger extends Module<ModuleShared> {
 
   /**
    * Starts a network-wide ban or unban. The authorization of `reporter` is checked by the caller;
-   * the target's immunity is checked here, once, for every entry point (RFC v3 §10.3).
+   * the target's immunity is checked here, once, for every entry point (RFC v3 §10.3), and so is whether the
+   * operation has anything to do: no BAN for who is already banned everywhere, no UNBAN for who is banned nowhere.
    */
   public async banAll(
     target: User | number,
@@ -272,8 +280,8 @@ export class TgLogger extends Module<ModuleShared> {
     reason?: string,
     idempotencyKey?: string
   ): Promise<BanAllStartResult> {
+    const targetId = typeof target === "number" ? target : target.id
     if (type === "BAN") {
-      const targetId = typeof target === "number" ? target : target.id
       const immune = await isBanAllImmune(targetId).catch((error: unknown) => {
         logger.error({ error, targetId, entryPoint }, "[banall] Cannot check the target's immunity")
         return null
@@ -285,6 +293,34 @@ export class TgLogger extends Module<ModuleShared> {
         }
       if (immune)
         return { started: false, message: fmt(({ n }) => n`This user has special roles so cannot be banned.`) }
+    }
+
+    try {
+      const rejection = await findBanAllRejection(this.shared.api, type, targetId, () =>
+        modules.get("banAll").getLatestOperation(targetId)
+      )
+      if (rejection?.code === "IN_PROGRESS")
+        return { started: true, message: fmt(({ b }) => b`${type} All was already started.`) }
+      if (rejection?.code === "ALREADY_BANNED")
+        return {
+          started: false,
+          alreadyBanned: true,
+          message: fmt(({ n }) => n`This user is already banned from all groups`),
+        }
+      if (rejection?.code === "NOT_BANNED")
+        return {
+          started: false,
+          message:
+            rejection.inaccessible === 0
+              ? fmt(({ n }) => n`This user is not banned in any group`)
+              : fmt(({ n }) => n`No ban found, but the bot cannot access ${rejection.inaccessible} group(s)`),
+        }
+    } catch (error) {
+      logger.error({ error, targetId, type, entryPoint }, "[banall] Cannot check the target's bans")
+      return {
+        started: false,
+        message: fmt(({ n }) => n`Cannot check whether this user is already banned, try again later.`),
+      }
     }
 
     const banAll: BanAll = {
@@ -551,14 +587,22 @@ export class TgLogger extends Module<ModuleShared> {
           ],
           { sep: "\n" }
         )
-        const usageMenu = await grantMessageMenu({
-          target: props.from,
-          interrupted: false,
-          deleted: false,
-          chatId: props.chat.id,
-          message: props.message,
-        })
-        await this.log(this.topics.grants, msg, { reply_markup: usageMenu, disable_notification: false })
+        const itemId = newKeyboardId()
+        const usageMenu = await grantMessageMenu(
+          {
+            target: props.from,
+            interrupted: false,
+            deleted: false,
+            chatId: props.chat.id,
+            message: props.message,
+          },
+          itemId
+        )
+        const card = await this.log(this.topics.grants, msg, { reply_markup: usageMenu, disable_notification: false })
+        if (card)
+          await modules
+            .get("moderationItems")
+            .open(grantedMessageItem(itemId, props.message, props.from), { messageId: card.message_id })
         const copies = await this.forward(this.topics.grants, props.chat.id, [props.message.message_id])
         if (!copies) await this.logMissingCopy(this.topics.grants, 1)
         return msg

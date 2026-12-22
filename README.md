@@ -124,6 +124,24 @@ first-post classifications with reasons and cross-chat counts, join decisions an
 review delivery, local bans, network BanAll starts, moderator decisions, and dependency failures. Identifiers let
 operators correlate actions without logging raw message text, contact details, or the fingerprint secret.
 
+## Moderation from the dashboard
+
+The cards that wait for a moderator (user reports, campaign spam reviews, messages sent with a grant) are also shown in
+the admin dashboard, which can press the same buttons. `src/modules/moderation-items` keeps a record of each card,
+sealed in Redis, and sends its whole state to the backend's `tg.moderation.sync` whenever it changes. Updates wait in a
+queue that survives a restart, so a backend that is down, or does not know the procedure yet, only delays them.
+
+A button pressed in the dashboard arrives on the WebSocket as `pressModerationButton` and runs the button's own
+callback, as the moderator's Telegram account and in the same per-user queue as presses in Telegram: permissions,
+replies on the card and audit records are the same. Cards posted before this module existed work only in Telegram.
+
+Going back to a version without this module leaves the cards working in Telegram, but the dashboard does not learn what
+is decided meanwhile: after upgrading again those cards can look open there until they expire. Pressing their buttons is
+safe, because an action already taken is not repeated.
+
+To add a button to one of these menus, give it an `id`, return an `outcome` when it takes effect, and add both to the
+backend's `src/moderation/contract.ts` first.
+
 ## IdP authorization
 
 The bot uses `@polinetwork/auth-kit` to obtain a cached `client_credentials` token with

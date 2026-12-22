@@ -9,10 +9,11 @@ import { EMPTY_CAMPAIGN_REPUTATION } from "@/middlewares/campaign-spam/classifie
 import type { CampaignOpenReview } from "@/middlewares/campaign-spam/reputation"
 import { campaignSpamReputation } from "@/middlewares/campaign-spam/service"
 import { Moderation } from "@/modules/moderation"
+import type { NewItem } from "@/modules/moderation-items"
 import type { TelemetryContextFlavor } from "@/modules/telemetry"
 import type { Context } from "@/utils/types"
 
-const { calls, mutations, storedMessage, tgLogger } = vi.hoisted(() => {
+const { calls, moderationItems, mutations, storedMessage, tgLogger } = vi.hoisted(() => {
   const calls: string[] = []
   const track = <T>(name: string, result: T) =>
     vi.fn(async () => {
@@ -22,6 +23,7 @@ const { calls, mutations, storedMessage, tgLogger } = vi.hoisted(() => {
   return {
     calls,
     storedMessage: vi.fn(),
+    moderationItems: { open: vi.fn(async (_item: NewItem, _card: unknown) => {}) },
     tgLogger: {
       preserveEvidence: track<number | null>("preserveEvidence", 70),
       discardEvidence: track("discardEvidence", undefined),
@@ -45,7 +47,7 @@ vi.mock("@/backend", () => {
   const client = { tg: { access: { resolve: { query: vi.fn().mockResolvedValue({}) } } } }
   return { serviceBackend: client, backendFor: () => client }
 })
-vi.mock("@/modules", () => ({ modules: { get: () => tgLogger } }))
+vi.mock("@/modules", () => ({ modules: { get: (name: string) => (name === "tgLogger" ? tgLogger : moderationItems) } }))
 vi.mock("@/modules/moderation", () => ({
   Moderation: { mute: vi.fn(), ban: vi.fn() },
   automaticModerator: (user: unknown) => ({ user, basis: "automatic" }),
@@ -124,6 +126,17 @@ describe("campaign quarantine", () => {
     expect(lastCard()).toContain("来收米 @some_handle")
     expect(tgLogger.actionRequired).toHaveBeenCalledWith(expect.anything(), undefined, 70)
     expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("6h")
+    const [item, card] = moderationItems.open.mock.calls[0]
+    expect(item).toMatchObject({
+      kind: "campaign_review",
+      target: { id: 42, name: "Member" },
+      message: { text: "来收米 @some_handle", url: null },
+      review: { source: "message", suspicion: "high", messageDeleted: true, attempts: 1 },
+    })
+    // The dashboard explains the review with the sentences of the card.
+    for (const reason of item.review?.reasons ?? []) expect(lastCard()).toContain(reason)
+    expect(item.review?.reasons).not.toHaveLength(0)
+    expect(card).toMatchObject({ messageId: 71, text: lastCard() })
   })
 
   it("holds a returning account longer and retires its previous card", async () => {
@@ -171,6 +184,7 @@ describe("campaign quarantine", () => {
 
     expect(mutations.markCurrentReview).not.toHaveBeenCalled()
     expect(tgLogger.supersedeActionRequired).not.toHaveBeenCalled()
+    expect(moderationItems.open).not.toHaveBeenCalled()
   })
 
   it.each([

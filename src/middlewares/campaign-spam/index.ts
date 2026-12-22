@@ -2,6 +2,7 @@ import type { Api, Filter } from "grammy"
 import type { ChatPermissions, Message } from "grammy/types"
 import { hasPermission, PERMISSION, resolveOne } from "@/access"
 import { serviceBackend } from "@/backend"
+import { newKeyboardId } from "@/lib/menu"
 import { logger } from "@/logger"
 import { modules } from "@/modules"
 import { automaticModerator, Moderation } from "@/modules/moderation"
@@ -40,6 +41,7 @@ import {
 } from "./reputation"
 import { campaignSpamReviewKeyboard } from "./review"
 import { type CampaignReviewEvidence, campaignSpamReviewCard } from "./review-card"
+import { campaignReviewItem } from "./review-item"
 import { type CampaignSpamReview, type CampaignSpamReviewDraft, createCampaignSpamReview } from "./review-payload"
 import { campaignSpamConfig } from "./runtime-config"
 import { campaignSpamReputation } from "./service"
@@ -270,20 +272,28 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         .then((chat) => chat.invite_link)
         .catch(() => undefined)
       const { first_name, last_name } = review.target
+      const itemId = newKeyboardId()
       const keyboard = await campaignSpamReviewKeyboard(
         review,
-        evidence.message?.text ?? `${first_name} ${last_name ?? ""}`
+        evidence.message?.text ?? `${first_name} ${last_name ?? ""}`,
+        itemId
       )
-      const cardMessageId = await modules
-        .get("tgLogger")
-        .actionRequired(campaignSpamReviewCard(review, { ...evidence, chatInviteLink }), keyboard, evidenceId)
-      if (cardMessageId === null)
+      const card = campaignSpamReviewCard(review, { ...evidence, chatInviteLink })
+      const cardMessageId = await modules.get("tgLogger").actionRequired(card, keyboard, evidenceId)
+      if (cardMessageId === null) {
         logger.error({ actorId: review.target.id }, "[CampaignSpam] Review could not be queued")
-      else
-        logger.info(
-          { actorId: review.target.id, chatId: review.chat.id, reviewId: review.reviewId },
-          "[CampaignSpam] Moderator review queued"
-        )
+        return null
+      }
+      logger.info(
+        { actorId: review.target.id, chatId: review.chat.id, reviewId: review.reviewId },
+        "[CampaignSpam] Moderator review queued"
+      )
+      // The buttons append the decision to the card's text, which only Telegram would send along with a press.
+      await modules.get("moderationItems").open(campaignReviewItem(itemId, review, evidence), {
+        messageId: cardMessageId,
+        text: card.text,
+        entities: card.entities,
+      })
       return cardMessageId
     } catch (error) {
       reportDependencyError(error, "campaign review queue")
@@ -443,12 +453,12 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           `Campaign spam: ${reasons.join(", ")}`
         )
         if (result.isErr()) {
-          logger.error(
-            { error: result.error, actorId: ctx.from.id, chatId: ctx.chatId },
-            "[CampaignSpam] Quarantine failed"
-          )
+          const { error } = result
+          if (error.code === "ALREADY_BANNED")
+            logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Author is already banned")
+          else logger.error({ error, actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Quarantine failed")
           // The message is deleted before the mute, so this copy may be the only one left.
-          if (evidenceId !== null && !result.error.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
+          if (evidenceId !== null && !error.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
           return
         }
 
@@ -556,8 +566,11 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
             .get("tgLogger")
             .banAll(ctx.from, automaticModerator(ctx.me), "BAN", "campaign_automatic", reason, claim.idempotencyKey)
           await Promise.all([mutations.assertOwned(), this.reputation.assertBanAllOperation(ctx.from.id, claim.token)])
-          if (result.started) {
-            logger.info({ actorId: ctx.from.id }, "[CampaignSpam] Network BanAll started")
+          if (result.started || result.alreadyBanned) {
+            logger.info(
+              { actorId: ctx.from.id },
+              `[CampaignSpam] Network BanAll ${result.started ? "started" : "already in force"}`
+            )
             const completed = await this.reputation.completeBanAllOperation(ctx.from.id, claim.token)
             if (!completed) logger.warn({ actorId: ctx.from.id }, "[CampaignSpam] BanAll lease expired")
             return

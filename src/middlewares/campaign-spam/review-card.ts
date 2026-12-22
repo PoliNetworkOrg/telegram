@@ -18,7 +18,7 @@ const MAX_TRANSLATED_CHARACTERS = 120
 const HANDLE_PATTERN = /@\w{3,32}(?!\w)/gu
 const NON_LATIN_LETTER_PATTERN = /(?!\p{Script=Latin})\p{L}/u
 
-/** What the guard observed; shown to moderators once and never stored with the review state. */
+/** What the guard observed; shown to moderators on the card and in the dashboard, not kept in the review state. */
 export type CampaignReviewEvidence = {
   message?: {
     text: string
@@ -227,6 +227,27 @@ function joinLines(lines: readonly (FormattedString | string)[]): FormattedStrin
   return fmt(lines.flatMap((line, index) => (index === 0 ? [line] : ["\n", line])))
 }
 
+/** What the guard concluded, in sentences for a moderator who reads no Chinese and does not know the detector. */
+export function describeCampaignReview(
+  review: CampaignSpamReviewDraft,
+  evidence: CampaignReviewEvidence
+): { suspicion: CampaignSuspicion; reasons: string[]; topics: string[] } {
+  const { message, distinctAuthors, distinctChats } = evidence
+  const reasons = new Set(review.reasons.map((reason) => describeReason(reason, review, evidence)))
+  if (!message && profileTopics(review.target).length > 0) reasons.add(profileDescription(review.target))
+  if (distinctAuthors && distinctAuthors > 1)
+    reasons.add(
+      `The same text came from ${count(distinctAuthors, "account")} in ${count(distinctChats ?? 1, "group")} in the last few hours`
+    )
+  return {
+    suspicion:
+      evidence.suspicion ??
+      (message ? messageSuspicion(review.reasons, distinctAuthors) : joinSuspicion(review.reasons)),
+    reasons: [...reasons],
+    topics: (message?.topics ?? []).slice(0, MAX_LISTED_ITEMS).map((topic) => TOPIC_DESCRIPTIONS[topic]),
+  }
+}
+
 /** Explains one review to a moderator who reads no Chinese and does not know the detector. */
 export function campaignSpamReviewCard(
   review: CampaignSpamReviewDraft,
@@ -234,15 +255,7 @@ export function campaignSpamReviewCard(
 ): FormattedString {
   const { message } = evidence
   const attempts = evidence.attempts ?? 1
-  const suspicion =
-    evidence.suspicion ??
-    (message ? messageSuspicion(review.reasons, evidence.distinctAuthors) : joinSuspicion(review.reasons))
-  const reasons = new Set(review.reasons.map((reason) => describeReason(reason, review, evidence)))
-  if (!message && profileTopics(review.target).length > 0) reasons.add(profileDescription(review.target))
-  if (evidence.distinctAuthors && evidence.distinctAuthors > 1)
-    reasons.add(
-      `The same text came from ${count(evidence.distinctAuthors, "account")} in ${count(evidence.distinctChats ?? 1, "group")} in the last few hours`
-    )
+  const { suspicion, reasons, topics } = describeCampaignReview(review, evidence)
 
   const sections: (FormattedString | string)[][] = [
     [
@@ -262,13 +275,13 @@ export function campaignSpamReviewCard(
   ]
   if (message) {
     sections.push(formatMessage(message))
-    if (message.topics.length > 0)
+    if (topics.length > 0)
       sections.push([
         fmt`📖 ${bold("What it says")} (recognized from known slang):`,
-        ...message.topics.slice(0, MAX_LISTED_ITEMS).map((topic) => `• ${TOPIC_DESCRIPTIONS[topic]}`),
+        ...topics.map((topic) => `• ${topic}`),
       ])
   }
-  sections.push([fmt`🚩 ${bold("Why it was flagged:")}`, ...[...reasons].map((reason) => `• ${reason}`)])
+  sections.push([fmt`🚩 ${bold("Why it was flagged:")}`, ...reasons.map((reason) => `• ${reason}`)])
   sections.push(formatStatus(evidence, suspicion), [
     fmt`${bold("Confirm BanAll")}: bans the account from every group and teaches the filter to recognize it.`,
     fmt`${bold("Release")}: lifts the restrictions. Its next messages are still checked${message && !message.undeletedUrl ? "; the deleted one is not restored" : ""}.`,
