@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 const dependencies = vi.hoisted(() => ({
   deleteMessages: vi.fn(),
   preDelete: vi.fn(),
+  restrictChatMember: vi.fn(),
   error: vi.fn(),
   warn: vi.fn(),
 }))
@@ -20,7 +21,7 @@ vi.mock("@/modules", () => ({
       api: {
         deleteMessages: dependencies.deleteMessages,
         getChatMember: async () => ({ status: "member" }),
-        restrictChatMember: async () => true,
+        restrictChatMember: dependencies.restrictChatMember,
       },
       botInfo: { id: 7 },
     },
@@ -43,6 +44,7 @@ function message(id: number, ageSeconds: number): Message {
 describe("Moderation.deleteMessages", () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    dependencies.restrictChatMember.mockResolvedValue(true)
     dependencies.preDelete.mockImplementation(async (messages: Message[]) => ({
       count: messages.length,
       logMessageIds: [500],
@@ -101,5 +103,10 @@ describe("Moderation.deleteMessages", () => {
 
     dependencies.deleteMessages.mockRejectedValueOnce(new Error("400: Bad Request"))
     expect((await mute(message(10, HOUR))).unwrapOr(null)).toEqual({ messagesDeleted: false })
+
+    // The message is deleted before the mute, so a refused mute can still leave it deleted.
+    dependencies.restrictChatMember.mockRejectedValue(new Error("400: Bad Request"))
+    expect((await mute(message(10, HOUR)))._unsafeUnwrapErr()).toMatchObject({ messagesDeleted: true })
+    expect((await mute(message(10, 49 * HOUR)))._unsafeUnwrapErr()).toMatchObject({ messagesDeleted: false })
   })
 })

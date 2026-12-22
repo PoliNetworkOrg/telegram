@@ -32,7 +32,6 @@ const { calls, mutations, storedMessage, tgLogger } = vi.hoisted(() => {
     mutations: {
       assertOwned: vi.fn(async () => {}),
       openReview: vi.fn(async (): Promise<CampaignOpenReview | null> => null),
-      recordOpenReview: track("recordOpenReview", undefined),
       markCurrentReview: track("markCurrentReview", undefined),
       recordConfirmed: vi.fn(async () => {}),
       recordDeniedActor: vi.fn(async () => {}),
@@ -117,7 +116,7 @@ describe("campaign quarantine", () => {
   it("preserves the message before deleting it and shows it to moderators", async () => {
     await receive({ message: { text: "来收米 @some_handle" } })
 
-    expect(calls).toEqual(["preserveEvidence", "mute", "actionRequired", "markCurrentReview", "recordOpenReview"])
+    expect(calls).toEqual(["preserveEvidence", "mute", "actionRequired", "markCurrentReview"])
     expect(lastCard()).toContain("来收米 @some_handle")
     expect(tgLogger.actionRequired).toHaveBeenCalledWith(expect.anything(), undefined, 70)
     expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("10m")
@@ -129,8 +128,9 @@ describe("campaign quarantine", () => {
 
     expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("1d")
     expect(lastCard()).toContain("Attempt 3")
-    expect(mutations.recordOpenReview).toHaveBeenCalledWith(
+    expect(mutations.markCurrentReview).toHaveBeenCalledWith(
       chat.id,
+      expect.any(String),
       expect.objectContaining({ cardMessageId: 71, attempts: 3 })
     )
     expect(tgLogger.supersedeActionRequired).toHaveBeenCalledWith(60, 71)
@@ -143,15 +143,28 @@ describe("campaign quarantine", () => {
 
     expect(mutations.markCurrentReview).not.toHaveBeenCalled()
     expect(tgLogger.supersedeActionRequired).not.toHaveBeenCalled()
-    expect(tgLogger.discardEvidence).toHaveBeenCalledWith(70)
   })
 
-  it("discards the evidence when the account cannot be muted", async () => {
-    vi.mocked(Moderation.mute).mockResolvedValue(err({ code: "PERFORM_ERROR", fmtError: "", strError: "" }))
+  it.each([
+    { messagesDeleted: true, discarded: 0 },
+    { messagesDeleted: false, discarded: 1 },
+  ])("discards the evidence only while the original exists: $messagesDeleted", async ({
+    messagesDeleted,
+    discarded,
+  }) => {
+    vi.mocked(Moderation.mute).mockResolvedValueOnce(
+      err({ code: "PERFORM_ERROR", fmtError: "", strError: "", messagesDeleted })
+    )
     await receive({ message: { text: "来收米" } })
-
-    expect(tgLogger.discardEvidence).toHaveBeenCalledWith(70)
     expect(tgLogger.actionRequired).not.toHaveBeenCalled()
+    expect(tgLogger.discardEvidence).toHaveBeenCalledTimes(discarded)
+
+    tgLogger.discardEvidence.mockClear()
+    vi.mocked(Moderation.mute).mockResolvedValueOnce(ok({ messagesDeleted }))
+    tgLogger.actionRequired.mockResolvedValueOnce(null)
+    await receive({ message: { text: "来收米" } })
+    expect(tgLogger.actionRequired).toHaveBeenCalledOnce()
+    expect(tgLogger.discardEvidence).toHaveBeenCalledTimes(discarded)
   })
 
   it("catches a new member who edits a greeting into an advertisement", async () => {

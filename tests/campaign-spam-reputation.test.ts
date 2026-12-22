@@ -144,6 +144,25 @@ class MemoryRedis implements CampaignRedis {
       return (await this.expire(leaseKey, Number(retentionSeconds))) ? 1 : 0
     }
 
+    if (script.includes("campaign-mark-current-review")) {
+      const [currentReview, openReview] = options.keys
+      const [fingerprint, attempts, retention] = options.arguments
+      if (!currentReview || !openReview || !fingerprint || !attempts || !retention) return 0
+      await this.set(currentReview, fingerprint, { EX: Number(retention) })
+      await this.set(openReview, attempts, { EX: Number(retention) })
+      return 1
+    }
+
+    if (script.includes("campaign-clear-current-review")) {
+      const [currentReview, openReview] = options.keys
+      const [fingerprint] = options.arguments
+      if (!currentReview || !openReview || !fingerprint) return 0
+      if ((await this.get(currentReview)) !== fingerprint) return 0
+      await this.del(currentReview)
+      await this.del(openReview)
+      return 1
+    }
+
     if (script.includes("campaign-record-confirmed")) {
       const [signature, user, confirmedAt, allowed, profileUsers, actorProfiles, signatureUsers, actorSignatures] =
         options.keys
@@ -393,8 +412,7 @@ describe("campaign reputation", () => {
 
     await reputation.runActorOperation(actor, async (mutations) => {
       expect(await mutations.openReview(-1001)).toBeNull()
-      await mutations.markCurrentReview(-1001, "review-1")
-      await mutations.recordOpenReview(-1001, open)
+      await mutations.markCurrentReview(-1001, "review-1", open)
       expect(await mutations.openReview(-1001)).toEqual(open)
       expect(await mutations.openReview(-1002)).toBeNull()
 
@@ -405,12 +423,46 @@ describe("campaign reputation", () => {
     })
   })
 
+  it("never separates a review from its attempts when Redis fails", async () => {
+    const actor = { id: 7, firstName: "Repeated Sender" }
+    const first = { cardMessageId: 55, attempts: 1, firstAttemptAt: now }
+    const second = { cardMessageId: 56, attempts: 2, firstAttemptAt: now }
+    const evaluate = client.eval.bind(client)
+    const failOnce = (name: string) => {
+      client.eval = async (script, options) => {
+        if (!script.includes(name)) return evaluate(script, options)
+        client.eval = evaluate
+        throw new Error("Redis unavailable")
+      }
+    }
+
+    await reputation.runActorOperation(actor, async (mutations) => {
+      await mutations.markCurrentReview(-1001, "review-1", first)
+
+      failOnce("campaign-mark-current-review")
+      await expect(mutations.markCurrentReview(-1001, "review-2", second)).rejects.toThrow("Redis unavailable")
+      expect(await mutations.isCurrentReview(-1001, "review-1")).toBe(true)
+      expect(await mutations.openReview(-1001)).toEqual(first)
+    })
+
+    const release = () =>
+      reputation.releaseConfirmedIfCurrent(actor, now, { chatId: -1001, reviewId: "review-1" }, async () => true)
+    failOnce("campaign-clear-current-review")
+    await expect(release()).rejects.toThrow("Redis unavailable")
+
+    // The review is still current, so a retry finishes the release instead of finding it stale.
+    expect(await release()).toBe("released")
+    await reputation.runActorOperation(actor, async (mutations) => {
+      expect(await mutations.isCurrentReview(-1001, "review-1")).toBe(false)
+      expect(await mutations.openReview(-1001)).toBeNull()
+    })
+  })
+
   it("groups attempts for as long as their review can be decided", async () => {
     const actor = { id: 7, firstName: "Repeated Sender" }
     const open = { cardMessageId: 55, attempts: 1, firstAttemptAt: now }
     await reputation.runActorOperation(actor, async (mutations) => {
-      await mutations.markCurrentReview(-1001, "review-1")
-      await mutations.recordOpenReview(-1001, open)
+      await mutations.markCurrentReview(-1001, "review-1", open)
     })
     now += (CAMPAIGN_REVIEW_RETENTION_SECONDS - 60) * 1000
     await reputation.runActorOperation(actor, async (mutations) => {

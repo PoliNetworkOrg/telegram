@@ -40,6 +40,22 @@ if redis.call("get", KEYS[1]) == ARGV[1] then
 end
 return 0
 `
+// The review pointer and its attempts change together, so a failure in between cannot leave them disagreeing.
+const MARK_CURRENT_REVIEW_SCRIPT = `
+-- campaign-mark-current-review
+redis.call("set", KEYS[1], ARGV[1], "EX", ARGV[3])
+redis.call("set", KEYS[2], ARGV[2], "EX", ARGV[3])
+return 1
+`
+const CLEAR_CURRENT_REVIEW_SCRIPT = `
+-- campaign-clear-current-review
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  redis.call("del", KEYS[1])
+  redis.call("del", KEYS[2])
+  return 1
+end
+return 0
+`
 const RECORD_CONFIRMED_SCRIPT = `
 -- campaign-record-confirmed
 local retention = ARGV[1]
@@ -181,9 +197,9 @@ export type CampaignActorMutations = {
   assertOwned(): Promise<void>
   clearCurrentReview(chatId: number, reviewId: string): Promise<void>
   isCurrentReview(chatId: number, reviewId: string): Promise<boolean>
-  markCurrentReview(chatId: number, reviewId: string): Promise<void>
+  /** Makes a review the only decidable one, together with the attempts it groups when it has any. */
+  markCurrentReview(chatId: number, reviewId: string, openReview?: CampaignOpenReview): Promise<void>
   openReview(chatId: number): Promise<CampaignOpenReview | null>
-  recordOpenReview(chatId: number, review: CampaignOpenReview): Promise<void>
   recordConfirmed(signals: CampaignConfirmationSignals): Promise<void>
   recordDeniedActor(): Promise<void>
 }
@@ -574,21 +590,13 @@ export class CampaignReputation {
           await assertOwned()
           return this.isCurrentReviewUnlocked(chatId, actor.id, reviewId)
         },
-        markCurrentReview: async (chatId, reviewId) => {
+        markCurrentReview: async (chatId, reviewId, openReview) => {
           await assertOwned()
-          await this.markCurrentReviewUnlocked(chatId, actor.id, reviewId)
+          await this.markCurrentReviewUnlocked(chatId, actor.id, reviewId, openReview)
         },
         openReview: async (chatId) => {
           await assertOwned()
           return this.openReviewUnlocked(chatId, actor.id)
-        },
-        recordOpenReview: async (chatId, review) => {
-          await assertOwned()
-          await this.client.set(
-            this.openReviewKey(chatId, actor.id),
-            [review.cardMessageId, review.attempts, review.firstAttemptAt].join(":"),
-            { EX: CAMPAIGN_REVIEW_RETENTION_SECONDS }
-          )
         },
         recordConfirmed: async (signals) => {
           await assertOwned()
@@ -772,9 +780,25 @@ export class CampaignReputation {
     return this.key(kind, this.reviewFingerprint(reviewId))
   }
 
-  private async markCurrentReviewUnlocked(chatId: number, actorId: number, reviewId: string): Promise<void> {
-    await this.client.set(this.currentReviewKey(chatId, actorId), this.reviewFingerprint(reviewId), {
-      EX: CAMPAIGN_REVIEW_RETENTION_SECONDS,
+  private async markCurrentReviewUnlocked(
+    chatId: number,
+    actorId: number,
+    reviewId: string,
+    openReview: CampaignOpenReview | undefined
+  ): Promise<void> {
+    const currentReviewKey = this.currentReviewKey(chatId, actorId)
+    const fingerprint = this.reviewFingerprint(reviewId)
+    if (!openReview) {
+      await this.client.set(currentReviewKey, fingerprint, { EX: CAMPAIGN_REVIEW_RETENTION_SECONDS })
+      return
+    }
+    await this.client.eval(MARK_CURRENT_REVIEW_SCRIPT, {
+      keys: [currentReviewKey, this.openReviewKey(chatId, actorId)],
+      arguments: [
+        fingerprint,
+        [openReview.cardMessageId, openReview.attempts, openReview.firstAttemptAt].join(":"),
+        String(CAMPAIGN_REVIEW_RETENTION_SECONDS),
+      ],
     })
   }
 
@@ -784,11 +808,10 @@ export class CampaignReputation {
 
   /** Forgets a decided review together with the attempts it grouped, unless a newer one replaced it. */
   private async clearCurrentReviewUnlocked(chatId: number, actorId: number, reviewId: string): Promise<void> {
-    const cleared = await this.client.eval(RELEASE_LEASE_SCRIPT, {
-      keys: [this.currentReviewKey(chatId, actorId)],
+    await this.client.eval(CLEAR_CURRENT_REVIEW_SCRIPT, {
+      keys: [this.currentReviewKey(chatId, actorId), this.openReviewKey(chatId, actorId)],
       arguments: [this.reviewFingerprint(reviewId)],
     })
-    if (Number(cleared) === 1) await this.client.del(this.openReviewKey(chatId, actorId))
   }
 
   private async openReviewUnlocked(chatId: number, actorId: number): Promise<CampaignOpenReview | null> {

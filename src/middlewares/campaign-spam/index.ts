@@ -445,7 +445,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
             { error: result.error, actorId: ctx.from.id, chatId: ctx.chatId },
             "[CampaignSpam] Quarantine failed"
           )
-          if (evidenceId !== null) await tgLogger.discardEvidence(evidenceId)
+          // The message is deleted before the mute, so this copy may be the only one left.
+          if (evidenceId !== null && !result.error.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
           return
         }
 
@@ -480,12 +481,12 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         )
         if (cardMessageId === null) {
           // An earlier card, if any, stays the current one, so moderators can still decide on this account.
-          if (evidenceId !== null) await tgLogger.discardEvidence(evidenceId)
+          // Without a card the copy is the only trace of a deleted message.
+          if (evidenceId !== null && !result.value.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
           return
         }
         // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
-        await mutations.markCurrentReview(ctx.chatId, review.reviewId)
-        await mutations.recordOpenReview(ctx.chatId, { cardMessageId, attempts, firstAttemptAt })
+        await mutations.markCurrentReview(ctx.chatId, review.reviewId, { cardMessageId, attempts, firstAttemptAt })
         if (previous) await tgLogger.supersedeActionRequired(previous.cardMessageId, cardMessageId)
       })
     } catch (error) {

@@ -114,24 +114,27 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     })
   }
 
-  private getModerationError(p: ModerationAction, code: ModerationErrorCode): ModerationError {
+  private getModerationError(p: ModerationAction, code: ModerationErrorCode, messagesDeleted = false): ModerationError {
     // biome-ignore lint/nursery/noUnnecessaryConditions: lying
     switch (code) {
       case "CANNOT_MOD_BOT":
         return {
           code,
+          messagesDeleted,
           fmtError: fmt(({ b }) => b`@${p.from.username} you cannot moderate the bot!`),
           strError: "You cannot moderate the bot",
         }
       case "CANNOT_MOD_YOURSELF":
         return {
           code,
+          messagesDeleted,
           fmtError: fmt(({ b }) => b`@${p.from.username} you cannot moderate yourself (smh)`),
           strError: "You cannot moderate yourself",
         }
       case "CANNOT_MOD_GROUPADMIN":
         return {
           code,
+          messagesDeleted,
           fmtError: fmt(
             ({ b }) => b`@${p.from.username} the user ${fmtUser(p.target)} is a group admin and cannot be moderated`
           ),
@@ -140,6 +143,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
       case "PERFORM_ERROR":
         return {
           code,
+          messagesDeleted,
           fmtError: fmt(() => "TG: Cannot perform the moderation action"),
           strError: "There was an error performing the moderation action",
         }
@@ -356,12 +360,14 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
           )
         : ok(null)
 
-    const performOk = await this.perform(p)
-    if (!performOk) return err(this.getModerationError(p, "PERFORM_ERROR")) // TODO: make the perform output a Result
-
     const deleted = preDeleteRes.unwrapOr(null)
+    const messagesDeleted = deleted !== null
+
+    const performOk = await this.perform(p)
+    if (!performOk) return err(this.getModerationError(p, "PERFORM_ERROR", messagesDeleted)) // TODO: make the perform output a Result
+
     await this.post(p, deleted)
-    return ok({ messagesDeleted: deleted !== null })
+    return ok({ messagesDeleted })
   }
 
   public async ban(
