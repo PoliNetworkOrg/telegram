@@ -45,16 +45,16 @@ const ORDINARY_CONTINUATIONS: Partial<Record<keyof typeof VARIANTS, string>> = {
   结: "束果构構业業合尾论論",
 }
 
-const DIGIT = "\\doq〇零一二三四五六七八九十两兩几幾数壹贰貳叁參肆伍陆陸柒捌玖拾"
-const THOUSAND = "千仟钎汘阡竏万萬k"
-const UNIT = `百佰栢絔粨竡${THOUSAND}张章`
+const DIGIT = "\\d〇零一二三四五六七八九十两兩几幾数壹贰貳叁參肆伍陆陸柒捌玖拾"
+const THOUSAND = "千仟钎汘阡竏万萬"
+/** Figures often end in Latin letters, which must not be the start of a word: `5km`, `周5 ooh`. */
+const WORD_END = "(?!\\p{Script=Latin})"
 /** A payment-like figure: 六百, 7qoo, 陆佰, 5k, 八ooo. */
-const AMOUNT = `(?:[${DIGIT}]+[${UNIT}]|[${DIGIT}][oq0]{2,}|[${DIGIT}]\\d{2,})`
+const AMOUNT = `(?:[${DIGIT}]+(?:[百佰栢絔粨竡${THOUSAND}张章]|k${WORD_END})|[${DIGIT}][oq0]{2,}${WORD_END}|[${DIGIT}]\\d{2,})`
 /** A figure nobody quotes for a day's rent or parking: 九仟, 好几k, 9qoo. */
-const LARGE_AMOUNT = `(?:好?[${DIGIT}][${THOUSAND}]|[${DIGIT}]\\d?[oq]{2,})`
-
-/** A figure spelled to dodge filters, whatever its size: 六竡, 伍佰, 8oo. */
-const DISGUISED_AMOUNT = `(?:[${DIGIT}][佰栢絔粨竡仟钎汘阡竏]|[${DIGIT}]\\d?[oq]{1,2})`
+const LARGE_AMOUNT = `(?:好?[${DIGIT}](?:[${THOUSAND}]|k${WORD_END})|[${DIGIT}]\\d?[oq]{2,}${WORD_END})`
+/** A figure spelled to dodge filters, whatever its size: 六竡, 伍佰, 8oo. One letter is not enough: `3 o 4`. */
+const DISGUISED_AMOUNT = `(?:[${DIGIT}][佰栢絔粨竡仟钎汘阡竏]|[${DIGIT}]\\d?[oq][oq0]${WORD_END})`
 
 /** Expands `{来}` to every known variant, and `{amount}`, `{large}`, and `{disguised}` to payment-like figures. */
 function pattern(...alternatives: string[]): RegExp {
@@ -134,7 +134,7 @@ const TOPIC_PATTERNS: Record<CampaignTopic, { strong?: RegExp; weak?: RegExp }> 
       "(?:(?<![今昨明生节節]){日}入|{日}{赚}).{0,2}(?:{amount}|过万|[⑥-⑨])",
       "{赚}{米}",
       `(?:{一}{单}|{一}{日}|{一}天|每日|每天).{0,4}[${DIGIT}]\\d?[oq]{2,}\\+?$`,
-      `{一}{单}.{0,2}{赚}(?:{amount}|几[百佰${THOUSAND}])`,
+      `{一}{单}.{0,2}{赚}(?:{amount}|几[百佰k${THOUSAND}])`,
       "(?:做事|兼{职}).{0,2}看{我}",
       "轻松{日}?{赚}(?:{amount}|几)|轻松(?:带走|破){amount}",
       "小白包教|零风控|秒核销|兼[吱织]"
@@ -197,7 +197,7 @@ const TOPIC_PATTERNS: Record<CampaignTopic, { strong?: RegExp; weak?: RegExp }> 
 /** Money offered to the reader, as opposed to a price, a wage, or a quantity. */
 const EARNINGS_PROMISE_PATTERN = pattern(
   "(?<![今昨明生节節]){日}入(?![夜场場])|{日}(?:{赚}|{结}|整)",
-  `{赚}.{0,2}(?:{amount}|几[百佰${THOUSAND}])|{赚}(?:点|些|钱|錢)`,
+  `{赚}.{0,2}(?:{amount}|几[百佰k${THOUSAND}])|{赚}(?:点|些|钱|錢)`,
   "带走{amount}|不用押金|无套路",
   "{disguised}|壹个?(?:二十|2[0o])|(?:二十|2[0o])壹个"
 )

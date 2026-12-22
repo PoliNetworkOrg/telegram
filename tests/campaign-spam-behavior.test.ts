@@ -57,7 +57,9 @@ describe("campaign edits", () => {
     expect(isRewrittenMessage("ciao a tuti", "ciao a tutti")).toBe(false)
     // Without whole words to compare, only new content counts, not the added link.
     expect(isRewrittenMessage("x = y + z", "x = y + z https://example.com/notes")).toBe(false)
+    expect(isRewrittenMessage("x = y + z", "x = y - z https://example.com/notes")).toBe(false)
     expect(isRewrittenMessage("x", "guadagna subito, scrivi a @x_money")).toBe(true)
+    expect(isRewrittenMessage("x", "https://example.com/offer")).toBe(true)
     expect(isRewrittenMessage(".", "https://example.com/offer")).toBe(true)
   })
 

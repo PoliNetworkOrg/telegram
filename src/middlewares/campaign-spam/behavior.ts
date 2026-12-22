@@ -4,7 +4,7 @@ const HAN_CHARACTER_PATTERN = /\p{Script=Han}/gu
 const WORD_PATTERN = /[\p{L}\p{N}]{2,}/gu
 const PLAIN_LINK_PATTERN = /(?:https?:\/\/|www\.|t\.me\/)\S/iu
 const CONTACT_ROUTE_PATTERN = /@\w+|(?:https?:\/\/|www\.|t\.me\/)\S+/giu
-const LETTER_OR_NUMBER_PATTERN = /[\p{L}\p{N}]/u
+const NOT_LETTER_OR_NUMBER_PATTERN = /[^\p{L}\p{N}]/gu
 /** Below this share of surviving words, an edit replaced the message instead of correcting it. */
 const MAX_KEPT_SHARE = 1 / 3
 const MIN_REPLACEMENT_TOKENS = 3
@@ -23,10 +23,12 @@ export function isRewrittenMessage(original: string, edited: string): boolean {
   const before = tokens(original)
   const after = tokens(edited)
   if (before.size === 0) {
-    // `x = y + z` has no words to compare, so a link added to it must not pass for new content. A lone `.` or
-    // emoji says nothing worth keeping: anything that follows it replaces it.
-    const added = LETTER_OR_NUMBER_PATTERN.test(original) ? tokens(edited.replace(CONTACT_ROUTE_PATTERN, " ")) : after
-    return added.size >= MIN_REPLACEMENT_TOKENS
+    // `x = y + z` has no words to compare: while it is still there, a link added next to it is not new content.
+    // A lone `.` or emoji says nothing worth keeping, so anything that follows it replaces it.
+    const content = original.replace(NOT_LETTER_OR_NUMBER_PATTERN, "")
+    const editedText = edited.replace(CONTACT_ROUTE_PATTERN, " ")
+    const isKept = content !== "" && editedText.replace(NOT_LETTER_OR_NUMBER_PATTERN, "").includes(content)
+    return (isKept ? tokens(editedText) : after).size >= MIN_REPLACEMENT_TOKENS
   }
   const kept = [...before].filter((token) => after.has(token)).length
   return kept / before.size < MAX_KEPT_SHARE

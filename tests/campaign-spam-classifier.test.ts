@@ -249,7 +249,7 @@ describe("campaign spam classifier", () => {
   })
 
   it("recognizes advertisements used as display names", () => {
-    for (const name of ["收益四位数", "唔活诗我", "玖Oo壹天", "著页🈶京喜", "TG号/飞机号/飞机会员"]) {
+    for (const name of ["收益四位数", "唔活诗我", "玖Oo壹天", "六o0壹天", "著页🈶京喜", "TG号/飞机号/飞机会员"]) {
       expect(isCampaignProfileName(name)).toBe(true)
     }
     for (const name of ["王小明", "清风明月", "微光", "Marco Rossi", "9Ooo", "李直播", "伍佰"]) {

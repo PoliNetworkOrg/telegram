@@ -85,6 +85,9 @@ describe("campaign lexicon", () => {
     "坐飞机会员有行李额吗",
     "一枚活泼的新生，求加群",
     "没事的话来加群聊天",
+    "没事的话来加群讨论MacBook",
+    "没事的话周5来加群ok",
+    "没事的话来加群 3 o 4",
   ])("does not treat ordinary student conversation as a lure: %s", (text) => {
     expect(matchCampaignTopics(text).isLure).toBe(false)
   })
