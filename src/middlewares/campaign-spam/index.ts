@@ -548,8 +548,11 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
             .get("tgLogger")
             .banAll(ctx.from, automaticModerator(ctx.me), "BAN", "campaign_automatic", reason, claim.idempotencyKey)
           await Promise.all([mutations.assertOwned(), this.reputation.assertBanAllOperation(ctx.from.id, claim.token)])
-          if (result.started) {
-            logger.info({ actorId: ctx.from.id }, "[CampaignSpam] Network BanAll started")
+          if (result.started || result.alreadyBanned) {
+            logger.info(
+              { actorId: ctx.from.id },
+              `[CampaignSpam] Network BanAll ${result.started ? "started" : "already in force"}`
+            )
             const completed = await this.reputation.completeBanAllOperation(ctx.from.id, claim.token)
             if (!completed) logger.warn({ actorId: ctx.from.id }, "[CampaignSpam] BanAll lease expired")
             return

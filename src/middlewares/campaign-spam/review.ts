@@ -179,7 +179,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
                   campaignSpamReputation.assertReviewOperation(data.reviewId, reviewToken),
                   campaignSpamReputation.assertBanAllOperation(data.target.id, claim.token),
                 ])
-                if (!result.started) {
+                if (!result.started && !result.alreadyBanned) {
                   await campaignSpamReputation.releaseBanAllOperation(data.target.id, claim.token)
                   return { completed: false, feedback: result.message }
                 }
@@ -187,7 +187,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
                 const recorded = await campaignSpamReputation.completeBanAllOperation(data.target.id, claim.token)
                 if (!recorded) logger.warn({ actorId: data.target.id }, "[CampaignSpam] BanAll lease expired")
                 await mutations.clearCurrentReview(data.chat.id, data.reviewId)
-                return { completed: true, feedback: "BanAll started" }
+                return { completed: true, feedback: result.started ? "BanAll started" : "BanAll was already in force" }
               } catch (error) {
                 await campaignSpamReputation.releaseBanAllOperation(data.target.id, claim.token).catch(() => {})
                 throw error

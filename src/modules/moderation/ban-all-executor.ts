@@ -8,7 +8,7 @@ type ExecutorApi = Pick<ModuleShared["api"], "banChatMember" | "unbanChatMember"
 
 export type DeleteAllLastMessages = (userId: number, chatId: number) => Promise<void>
 
-function isPermanentTelegramError(error: unknown): error is GrammyError {
+export function isPermanentTelegramError(error: unknown): error is GrammyError {
   return error instanceof GrammyError && error.error_code >= 400 && error.error_code < 500 && error.error_code !== 429
 }
 
@@ -43,7 +43,10 @@ export async function executeBanAllJob(
     }
     case "unban": {
       try {
-        const success = await changeMember(chatId, targetId, () => api.unbanChatMember(chatId, targetId))
+        // Without only_if_banned, Telegram removes the user from the groups they are a member of.
+        const success = await changeMember(chatId, targetId, () =>
+          api.unbanChatMember(chatId, targetId, { only_if_banned: true })
+        )
         if (!success) throw new Error("Failed to unban user")
         return
       } catch (error) {

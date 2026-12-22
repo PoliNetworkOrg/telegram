@@ -96,7 +96,7 @@ export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger }
     this.io.on("ban", async ({ chatId, userId, durationInSeconds }, cb) => {
       const error = await changeMember(chatId, userId, () =>
         this.shared.api.banChatMember(chatId, userId, {
-          until_date: durationInSeconds ? duration.zod.parse(`${durationInSeconds}s`).timestamp_s : undefined,
+          until_date: durationInSeconds ? duration.fromSeconds(durationInSeconds).timestamp_s : undefined,
         })
       )
         .then(() => null)
