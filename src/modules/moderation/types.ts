@@ -41,7 +41,12 @@ export type ModerationAction = {
     }
 )
 
+export type ModerationOutcome = {
+  /** Whether Telegram confirmed deleting the messages passed with the action, or at least some of them. */
+  messagesDeleted: boolean
+}
+
 export type DeleteMessagesError = "DELETE_ERROR" | "NOT_FOUND" | "TOO_OLD"
 
 export type ModerationErrorCode = "CANNOT_MOD_YOURSELF" | "CANNOT_MOD_BOT" | "CANNOT_MOD_GROUPADMIN" | "PERFORM_ERROR"
-export type ModerationError = { code: ModerationErrorCode; fmtError: string; strError: string }
+export type ModerationError = ModerationOutcome & { code: ModerationErrorCode; fmtError: string; strError: string }

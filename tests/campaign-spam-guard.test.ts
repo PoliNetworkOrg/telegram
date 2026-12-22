@@ -24,10 +24,7 @@ vi.mock("@/backend", () => {
 vi.mock("@/modules", () => ({ modules: {} }))
 vi.mock("@/modules/moderation", () => ({ Moderation: {} }))
 vi.mock("@/modules/telemetry", async () => import("@/modules/telemetry/middleware"))
-vi.mock("@/middlewares/campaign-spam/review", () => ({
-  campaignSpamReviewKeyboard: vi.fn(),
-  campaignSpamReviewText: vi.fn(),
-}))
+vi.mock("@/middlewares/campaign-spam/review", () => ({ campaignSpamReviewKeyboard: vi.fn() }))
 vi.mock("@/middlewares/campaign-spam/service", () => ({
   campaignSpamReputation: {
     inspectJoin: vi.fn(),

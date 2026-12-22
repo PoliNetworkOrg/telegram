@@ -27,8 +27,9 @@ Our new telegram bot.
 ## Campaign spam protection
 
 The campaign guard detects the short recruitment and fraud campaigns currently sent across the network. It uses
-normalized message signatures, a narrow lure lexicon, Telegram mentions and links, contact-card names, inline-bot
-metadata, URL domains, recent joins, and repetition across distinct authors and chats. It never bans on language,
+normalized message signatures, a campaign lexicon, text disguises, suspicious edits, automatic replies, Telegram
+mentions and links, contact-card names, inline-bot metadata, URL domains, recent joins, and repetition across distinct
+authors and chats. It never bans on language,
 an undocumented Telegram user-ID cutoff, a phone prefix, or profile metadata alone.
 
 Protection and the first-post join gate are always active; no feature-specific environment variables are needed.
@@ -43,6 +44,24 @@ IDs for 30 days. Raw message retention does not change.
 
 High-precision lures such as `收米`, `日入`, `上车吃肉`, `洗资`, `聘群演`, `注册送`, and `两分钟一单` can quarantine a
 Han-script message without requiring an `@mention`. Broad terms such as `米`, `学籍`, or `群演` do not match alone.
+`src/middlewares/campaign-spam/lexicon.ts` groups the known slang by topic (money mules, paid group members, cheap
+iPhones, gambling, and so on) and includes the homophones that spammers use to dodge filters, such as `进裙` for `进群`.
+A strong phrase is enough on its own, even for an established member, so it must have no ordinary use. Weak ones, which
+students also write, count only next to another topic and a promise of earnings. Before adding a strong phrase, look for
+ordinary words that contain the same characters (`清洗资料` contains `洗资`) and add them to the negative tests. The
+matched topics are what moderators read under "What it says", so give every new topic a plain description in
+`review-card.ts`.
+
+These signals work in any language:
+
+- Disguises: messages that are only an amount with letters for zeros (`9Ooo+`), and words hidden with invisible or
+  lookalike characters. Words spelled with custom emoji, and a few words that mix Latin and Cyrillic letters, need a new
+  or otherwise suspicious sender.
+- Edits: a message replaced by an advertisement after posting. The guard compares the edit with the stored original;
+  fixing a typo or adding a link to the same text does not match.
+- Automatic replies: a new member who answers people at least twice with 20 or more characters within three seconds.
+- Display names that are advertisements, on a first post or within a day of joining.
+
 Contact cards are inspected through their display name and phone number, but the phone is HMAC-protected before any
 evidence is stored.
 
@@ -53,12 +72,24 @@ Examples:
 - Match and BanAll: the same normalized campaign signature from 4 authors in 2 chats over 4 hours.
 - Do not match: `大家好，我是交换生，请问今天的课程在哪个教室？`.
 - Do not match: an established member sharing a contact named `王小明`.
+- Do not match: `有没有兼职推荐？想周末打工`, `验证码是六位数`, or `有人收米兰理工的教材吗`.
 
 Reputation is learned from confirmed campaigns and moderator decisions. The join gate also checks each applicant's
 existing BanAll and UnbanAll audit history, so previously banned targets work immediately.
 
-Quarantined messages create an action-required review with `Confirm BanAll` and `Release` buttons. Confirming trains
-the signature, account, and display-name reputation. Releasing removes learned reputation and restores permissions.
+Quarantined messages create an action-required review with `Confirm BanAll` and `Release` buttons. The guard forwards
+the message to that topic before deleting it, then replies to it with a card that explains, without detector jargon,
+who wrote it and where, what it says, what it said before an edit, and why it was flagged. For text in a non-Latin
+script, `Translate` opens Google Translate; the text leaves Telegram only when someone reading the topic presses it. The
+decision and its author are added to the card. If the mute or the card fails after the message was deleted, the
+forwarded copy stays in the topic without a card.
+
+The first quarantine mutes the account for ten minutes. If the account offends again in the same chat while its review
+is undecided, it is muted for one day and a new card, with the attempt count, replaces the previous one.
+
+Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
+message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also ban
+whoever writes `每天5`. Releasing removes learned reputation and restores permissions.
 Unrelated BanAll, unban, and unmute actions do not alter campaign reputation. Retained evidence includes hashes for
 button URLs and domains, mention targets, and inline-bot usernames. Telemetry records the classifier version, actual
 join outcomes, first-post catches, and campaign review feedback.
@@ -72,7 +103,8 @@ ordinary first-post restriction lasts for up to seven days and is removed after 
 beyond the freshness window does not bypass first-post review. The gate declines exact campaign user IDs and exact
 display-name fingerprints repeated by three confirmed campaign accounts. A partial exact match or a no-username
 profile containing several campaign markers stays read-only for moderator review; one benign post and the ordinary
-timeout cannot clear that review hold. Review permissions, callback data, pending state, and replay protection share a
+timeout cannot clear that review hold. Names that many people share, such as `A`, `gg`, or a single first name, never
+count as a match. Review permissions, callback data, pending state, and replay protection share a
 bounded 365-day lifecycle. If the review item cannot be delivered, the account falls back to the ordinary first-post
 path. Profile metadata alone never triggers an automatic decline.
 

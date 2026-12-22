@@ -1,6 +1,10 @@
 import { keyedHash } from "@/utils/crypto"
+import { CAMPAIGN_DISGUISES, type CampaignDisguise, detectCampaignDisguises } from "./disguise"
+import { type CampaignTopic, matchCampaignTopics } from "./lexicon"
 
 const HAN_PATTERN = /\p{Script=Han}/u
+const HAN_CHARACTERS_PATTERN = /\p{Script=Han}/gu
+const NAME_WORD_PATTERN = /\p{L}{3,}/gu
 const MENTION_PATTERN = /@[\p{L}\p{N}_]{3,}/gu
 const CONTROL_PATTERN = /\p{Cc}/gu
 const FORMAT_PATTERN = /\p{Cf}/gu
@@ -11,11 +15,14 @@ const NUMERIC_COMPONENTS_PATTERN = new RegExp(`[\\p{N}${CHINESE_NUMERALS}]+`, "g
 const ASCII_LETTER_PATTERN = /[a-z]/u
 const SPACE_PATTERN = /\s+/g
 const CAMPAIGN_LURE_PATTERN =
-  /(?:收米|上车吃肉|日入|洗资|聘群演|招群演|开房同住|查人查档|天眼查|网逃案件|#分钟#单|注册(?:即)?送|小额收|招兼职|招日结)/u
+  /(?:收米(?![兰其色白])|上车吃肉|(?<![今昨明生节])日入(?![夜场])|(?<!清)洗资|聘群演|招群演|开房同住|查人查档|网逃案件|#分钟#单|注册(?:即)?送|小额收(?!费)|招兼职|招日结)/u
 const CURRENCY_MARKER_PATTERN = /[🧧💰💵💸🤑]/u
 const NUMERIC_OFFER_PATTERN = /#\s*(?:\+|[ku])/u
 
-export const CAMPAIGN_SPAM_MODEL_VERSION = "deterministic-v2"
+/** Shorter signatures can be ordinary phrases (`你好 @someone`, `每天100`) and must never be learned. */
+const MIN_LEARNABLE_HAN_CHARACTERS = 6
+
+export const CAMPAIGN_SPAM_MODEL_VERSION = "deterministic-v3"
 export const CAMPAIGN_SPAM_FINGERPRINT_VERSION = "hmac-v2"
 
 declare const campaignFingerprintSecretBrand: unique symbol
@@ -30,10 +37,14 @@ export function createCampaignFingerprintSecret(value: string): CampaignFingerpr
 export type CampaignSpamDecision = "allow" | "quarantine" | "ban_all"
 
 export const CAMPAIGN_SPAM_REASONS = [
+  ...CAMPAIGN_DISGUISES,
+  "auto_reply",
+  "campaign_profile",
   "confirmed_signature",
   "confirmed_profile",
   "contact_card",
   "denied_user",
+  "edited_into_spam",
   "external_link",
   "first_post",
   "fresh_user",
@@ -62,6 +73,7 @@ export type CampaignMessageInput = {
   source?: "text" | "caption" | "contact"
   contactPhoneNumber?: string
   entityTypes?: readonly string[]
+  customEmojiCount?: number
   mentionedUserIds?: readonly number[]
   linkUrls?: readonly string[]
   buttonUrls?: readonly string[]
@@ -77,6 +89,9 @@ export type CampaignMessageSignals = {
   hasHan: boolean
   hasMention: boolean
   hasCampaignLure: boolean
+  /** What the lure is selling; empty unless `hasCampaignLure`. */
+  topics: CampaignTopic[]
+  disguises: CampaignDisguise[]
   hasContactCard: boolean
   hasLink: boolean
   mentionedHandleHashes: string[]
@@ -103,6 +118,8 @@ export type CampaignReputationSnapshot = {
   distinctChats: number
   slowDistinctAuthors: number
   slowDistinctChats: number
+  /** Latest observed join in milliseconds, while it is still fresh enough to be retained. */
+  joinedAt: number | null
 }
 
 export type CampaignClassification = {
@@ -123,6 +140,7 @@ export const EMPTY_CAMPAIGN_REPUTATION: CampaignReputationSnapshot = {
   distinctChats: 0,
   slowDistinctAuthors: 0,
   slowDistinctChats: 0,
+  joinedAt: null,
 }
 
 function normalizeNumericSpans(text: string): string {
@@ -150,7 +168,7 @@ export function normalizeCampaignText(text: string): string {
 
 /** Detects high-precision recruitment, fraud, gambling, and query-service phrases. */
 export function hasCampaignLure(text: string): boolean {
-  return CAMPAIGN_LURE_PATTERN.test(normalizeCampaignText(text))
+  return CAMPAIGN_LURE_PATTERN.test(normalizeCampaignText(text)) || matchCampaignTopics(text).isLure
 }
 
 /** Normalizes only Unicode, case, controls, and whitespace for exact profile comparison. */
@@ -265,6 +283,8 @@ export function extractCampaignSignals(
   const normalizedUrls = allUrls.map(normalizedButtonUrl).filter((url) => url !== null)
   const domains = allUrls.map(buttonDomain).filter((domain) => domain !== null)
   const linkedHandles = allUrls.map(linkedTelegramHandle).filter((handle) => handle !== null)
+  const { topics, isLure } = matchCampaignTopics(input.text)
+  const hasLure = isLure || CAMPAIGN_LURE_PATTERN.test(normalizedText)
 
   return {
     source: input.source ?? "text",
@@ -272,7 +292,9 @@ export function extractCampaignSignals(
     signatureHash: campaignIndicatorHash("signature", normalizedText, fingerprintSecret),
     hasHan: HAN_PATTERN.test(normalizedText),
     hasMention: hasEntityMention || mentionedHandles.length > 0,
-    hasCampaignLure: CAMPAIGN_LURE_PATTERN.test(normalizedText),
+    hasCampaignLure: hasLure,
+    topics: hasLure ? topics : [],
+    disguises: detectCampaignDisguises(input.text, input.customEmojiCount ?? 0),
     hasContactCard: input.source === "contact",
     hasLink: normalizedUrls.length > 0 || entityTypes.includes("url") || entityTypes.includes("text_link"),
     mentionedHandleHashes: [
@@ -309,23 +331,66 @@ export function isCampaignCandidate(signals: CampaignMessageSignals): boolean {
   )
 }
 
+/**
+ * Tells whether confirming this message may teach its signature to the network. A learned signature bans
+ * everyone who sends the same text, and signatures ignore the value of numbers (`每天100` equals `每天5`), so
+ * short, generic, or non-campaign messages only count against the account.
+ */
+export function isLearnableCampaignSignature(signals: CampaignMessageSignals): boolean {
+  if (!isCampaignCandidate(signals)) return false
+  return (signals.normalizedText.match(HAN_CHARACTERS_PATTERN)?.length ?? 0) >= MIN_LEARNABLE_HAN_CHARACTERS
+}
+
+/**
+ * Tells whether sharing a display name with confirmed spammers means anything. Many people are called `A` or
+ * `Marco`; few share a full name or a Han-script name.
+ */
+export function isDistinctiveProfileName(firstName: string, lastName?: string): boolean {
+  const name = normalizeProfileName(firstName, lastName)
+  if ((name.match(HAN_CHARACTERS_PATTERN)?.length ?? 0) >= 2) return true
+  return (name.match(NAME_WORD_PATTERN)?.length ?? 0) >= 2
+}
+
+/**
+ * Tells whether the display name itself carries a campaign advertisement. A message needs more, but nobody is
+ * called `600 a day`. One harmless topic is not enough: `李直播` (Li Livestream) may just stream.
+ */
+export function isCampaignProfileName(firstName: string, lastName?: string): boolean {
+  const name = `${firstName} ${lastName ?? ""}`
+  const { topics, promisesEarnings } = matchCampaignTopics(name)
+  return hasCampaignLure(name) || topics.length >= 2 || (topics.length === 1 && promisesEarnings)
+}
+
 /** Flags profiles for review only when several current campaign markers appear together. */
 export function isRiskyCampaignProfile(firstName: string, lastName?: string, username?: string): boolean {
   if (username) return false
   const normalized = normalizeCampaignText(`${firstName} ${lastName ?? ""}`)
   return (
     HAN_PATTERN.test(normalized) &&
-    (CAMPAIGN_LURE_PATTERN.test(normalized) ||
+    (isCampaignProfileName(firstName, lastName) ||
       CURRENCY_MARKER_PATTERN.test(normalized) ||
       NUMERIC_OFFER_PATTERN.test(normalized))
   )
 }
 
+export type CampaignMessageContext = {
+  firstPost?: boolean
+  /** The sender answers people faster than anyone can type. */
+  autoReply?: boolean
+  /** The sender's display name is itself an advertisement. */
+  campaignProfile?: boolean
+  /** An edit turned an unrelated message into an advertisement. */
+  editedIntoSpam?: boolean
+}
+
+/** Disguises with no ordinary use; the others need a new or otherwise suspicious sender. */
+const CONCLUSIVE_DISGUISES: ReadonlySet<CampaignDisguise> = new Set(["obfuscated_amount", "obfuscated_text"])
+
 /** Applies the auditable allow, quarantine, and BanAll decision rules. */
 export function classifyCampaignMessage(
   signals: CampaignMessageSignals,
   reputation: CampaignReputationSnapshot,
-  context: { firstPost?: boolean } = {}
+  context: CampaignMessageContext = {}
 ): CampaignClassification {
   const banReasons: CampaignSpamReason[] = []
   if (reputation.confirmedSignature) banReasons.push("confirmed_signature")
@@ -335,15 +400,21 @@ export function classifyCampaignMessage(
   if (reputation.slowFlood) banReasons.push("slow_flood")
   if (banReasons.length > 0) return { decision: "ban_all", reasons: banReasons }
 
-  if (!isCampaignCandidate(signals)) return { decision: "allow", reasons: [] }
-
-  const campaignReasons: CampaignSpamReason[] = []
-  if (signals.hasMention) campaignReasons.push("han_with_mention")
-  if (signals.hasCampaignLure) campaignReasons.push("campaign_lure")
-  if (signals.hasContactCard) campaignReasons.push("contact_card")
-  if (signals.hasLink) campaignReasons.push("external_link")
-  if (reputation.knownButtonDomain) campaignReasons.push("known_button_domain")
-  if (reputation.knownHandle) campaignReasons.push("known_handle")
+  const reasons: CampaignSpamReason[] = []
+  if (context.editedIntoSpam) reasons.push("edited_into_spam")
+  if (context.autoReply) reasons.push("auto_reply")
+  if (context.campaignProfile) reasons.push("campaign_profile")
+  reasons.push(...signals.disguises)
+  if (isCampaignCandidate(signals)) {
+    if (signals.hasMention) reasons.push("han_with_mention")
+    if (signals.hasCampaignLure) reasons.push("campaign_lure")
+    if (signals.hasContactCard) reasons.push("contact_card")
+    if (signals.hasLink) reasons.push("external_link")
+    if (reputation.knownButtonDomain) reasons.push("known_button_domain")
+    if (reputation.knownHandle) reasons.push("known_handle")
+  }
+  const isCandidate = reasons.length > 0 || isCampaignCandidate(signals)
+  if (!isCandidate) return { decision: "allow", reasons: [] }
 
   const supportingReasons: CampaignSpamReason[] = []
   if (context.firstPost) supportingReasons.push("first_post")
@@ -351,8 +422,13 @@ export function classifyCampaignMessage(
   if (signals.viaBotIdHash !== undefined) supportingReasons.push("via_bot")
   if (signals.hasInlineKeyboard) supportingReasons.push("inline_keyboard")
 
-  if (!signals.hasCampaignLure && supportingReasons.length === 0) return { decision: "allow", reasons: [] }
-  return { decision: "quarantine", reasons: [...campaignReasons, ...supportingReasons] }
+  const isConclusive =
+    context.editedIntoSpam ||
+    context.autoReply ||
+    (signals.hasHan && signals.hasCampaignLure) ||
+    signals.disguises.some((disguise) => CONCLUSIVE_DISGUISES.has(disguise))
+  if (!isConclusive && supportingReasons.length === 0) return { decision: "allow", reasons: [] }
+  return { decision: "quarantine", reasons: [...reasons, ...supportingReasons] }
 }
 
 /** Decides whether a join request should be declined or restricted and reviewed. */

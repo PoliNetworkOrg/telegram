@@ -1,5 +1,5 @@
 import { GrammyError, InlineKeyboard } from "grammy"
-import type { Message, User } from "grammy/types"
+import type { Message, MessageEntity, User } from "grammy/types"
 import { Module } from "@/lib/modules"
 import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
@@ -143,17 +143,48 @@ export class TgLogger extends Module<ModuleShared> {
     return "SENT"
   }
 
-  /** Sends an actionable moderation item and forwards its source message when available. */
-  public async actionRequired(text: string, replyMarkup: InlineKeyboard, sourceMessage?: Message): Promise<boolean> {
+  /**
+   * Forwards a message to the action-required topic so moderators can still see it after its deletion.
+   * Call this before deleting the message: Telegram cannot forward it afterwards.
+   */
+  public async preserveEvidence(message: Message): Promise<number | null> {
+    const [evidenceId] = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
+    return evidenceId ?? null
+  }
+
+  /** Removes preserved evidence that no moderation item refers to. */
+  public async discardEvidence(evidenceId: number): Promise<void> {
+    await this.shared.api.deleteMessage(this.groupId, evidenceId).catch((error: unknown) => {
+      logger.warn({ error, evidenceId }, "[TgLogger] Failed to discard moderation evidence")
+    })
+  }
+
+  /** Sends an actionable moderation item, as a reply to its evidence when available. */
+  public async actionRequired(
+    { text, entities }: { text: string; entities: MessageEntity[] },
+    replyMarkup: InlineKeyboard,
+    evidenceId?: number | null
+  ): Promise<number | null> {
     const sent = await this.log(this.topics.actionRequired, text, {
+      entities,
+      parse_mode: undefined, // the entities already carry the formatting: opt out of the default MarkdownV2
       reply_markup: replyMarkup,
       disable_notification: false,
+      ...(evidenceId ? { reply_parameters: { message_id: evidenceId, allow_sending_without_reply: true } } : {}),
     })
-    if (!sent) return false
-    if (sourceMessage) {
-      await this.forward(this.topics.actionRequired, sourceMessage.chat.id, [sourceMessage.message_id])
-    }
-    return true
+    return sent?.message_id ?? null
+  }
+
+  /** Replaces the buttons of an outdated moderation item with a link to the one that took its place. */
+  public async supersedeActionRequired(outdatedMessageId: number, currentMessageId: number): Promise<void> {
+    const url = `https://t.me/c/${stripChatId(this.groupId)}/${this.topics.actionRequired}/${currentMessageId}`
+    await this.shared.api
+      .editMessageReplyMarkup(this.groupId, outdatedMessageId, {
+        reply_markup: new InlineKeyboard().url("↪️ Replaced by a newer report", url),
+      })
+      .catch((error: unknown) => {
+        logger.warn({ error, outdatedMessageId }, "[TgLogger] Failed to supersede a moderation item")
+      })
   }
 
   // NOTE: this does not delete the messages

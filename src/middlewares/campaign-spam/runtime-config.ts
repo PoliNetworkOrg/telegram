@@ -5,6 +5,7 @@ import { createCampaignSpamConfig } from "./config"
 export const campaignSpamConfig = createCampaignSpamConfig({
   fingerprintSecret: env.BOT_TOKEN,
   quarantineDuration: "10m",
+  repeatQuarantineDuration: "1d",
   burstWindowSeconds: 600,
   burstAuthorThreshold: 3,
   burstChatThreshold: 2,

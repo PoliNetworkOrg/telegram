@@ -4,15 +4,10 @@ import { logger } from "@/logger"
 import { modules } from "@/modules"
 import { Moderation, moderatorFor } from "@/modules/moderation"
 import type { Moderator } from "@/modules/moderation/types"
-import { fmt, fmtChat, fmtUser } from "@/utils/format"
 import type { Context } from "@/utils/types"
 import { CAMPAIGN_REVIEW_RETENTION_SECONDS, campaignActorFromUser } from "./reputation"
-import {
-  type CampaignSpamReview,
-  type CampaignSpamReviewDraft,
-  openCampaignSpamReview,
-  sealCampaignSpamReview,
-} from "./review-payload"
+import { campaignTranslationUrl, resolvedCampaignReviewCard } from "./review-card"
+import { type CampaignSpamReview, openCampaignSpamReview, sealCampaignSpamReview } from "./review-payload"
 import { campaignSpamConfig } from "./runtime-config"
 import { campaignSpamReputation } from "./service"
 
@@ -55,24 +50,27 @@ async function authorizeAndOpenReview(
   }
 }
 
-/** Formats the action-required summary shown to network moderators. */
-export function campaignSpamReviewText(review: CampaignSpamReviewDraft): string {
-  const sourceLabel =
-    review.source === "message"
-      ? "message quarantine"
-      : review.source === "member_join"
-        ? "restricted direct join"
-        : "restricted join request"
-  return fmt(
-    ({ b, code, n }) => [
-      b`Campaign spam review`,
-      n`${b`Source:`} ${sourceLabel}`,
-      n`${b`Target:`} ${fmtUser(review.target)}`,
-      n`${b`Group:`} ${fmtChat(review.chat)}`,
-      n`${b`Reasons:`} ${code`${review.reasons.join(", ")}`}`,
-    ],
-    { sep: "\n" }
-  )
+/** Records the decision on the card, or at least removes its buttons when the text cannot be edited. */
+async function resolveReviewCard(ctx: CallbackCtx<Context>, action: string): Promise<void> {
+  const card = ctx.callbackQuery.message
+  if (card && "text" in card && card.text) {
+    const resolved = resolvedCampaignReviewCard(
+      { text: card.text, entities: card.entities },
+      { action, moderator: ctx.from, date: new Date() }
+    )
+    try {
+      await ctx.editMessageText(resolved.text, {
+        entities: resolved.entities,
+        parse_mode: undefined, // the entities already carry the formatting: opt out of the default MarkdownV2
+        reply_markup: undefined,
+        link_preview_options: { is_disabled: true },
+      })
+      return
+    } catch (error) {
+      logger.warn({ error }, "[CampaignSpam] Failed to record the decision on the review card")
+    }
+  }
+  await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
 }
 
 const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<string>(
@@ -80,7 +78,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
   [
     [
       {
-        text: "Confirm BanAll",
+        text: "🚨 Confirm BanAll",
         cb: async ({ data: payload, ctx }) => {
           const access = await authorizeAndOpenReview(ctx, payload, "confirm")
           if (!("review" in access)) return access
@@ -215,12 +213,12 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
             { actorId: data.target.id, chatId: data.chat.id, moderatorId: ctx.from.id, reviewId: data.reviewId },
             "[CampaignSpam] Moderator confirm review completed"
           )
-          await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
+          await resolveReviewCard(ctx, outcome.feedback)
           return { deleteData: true, feedback: outcome.feedback }
         },
       },
       {
-        text: "Release",
+        text: "✅ Release",
         cb: async ({ data: payload, ctx }) => {
           const access = await authorizeAndOpenReview(ctx, payload, "release")
           if (!("review" in access)) return access
@@ -297,12 +295,10 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
             },
             "[CampaignSpam] Moderator release review completed"
           )
-          await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
-          return {
-            deleteData: true,
-            feedback:
-              releaseResult === "stale" ? "A newer review or confirmation superseded this item" : "Member released",
-          }
+          const feedback =
+            releaseResult === "stale" ? "A newer review or confirmation superseded this item" : "Member released"
+          await resolveReviewCard(ctx, feedback)
+          return { deleteData: true, feedback }
         },
       },
     ],
@@ -311,7 +307,12 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
   { ttlSeconds: CAMPAIGN_REVIEW_RETENTION_SECONDS }
 )
 
-/** Creates a review keyboard whose persisted callback state is authenticated and encrypted. */
-export function campaignSpamReviewKeyboard(review: CampaignSpamReview) {
-  return campaignSpamReviewMenu(sealCampaignSpamReview(review, campaignSpamConfig.fingerprintSecret))
+/**
+ * Creates a review keyboard whose persisted callback state is authenticated and encrypted. Text in a script
+ * moderators may not read also gets a translation button.
+ */
+export async function campaignSpamReviewKeyboard(review: CampaignSpamReview, reviewedText: string) {
+  const keyboard = await campaignSpamReviewMenu(sealCampaignSpamReview(review, campaignSpamConfig.fingerprintSecret))
+  const translationUrl = campaignTranslationUrl(reviewedText)
+  return translationUrl ? keyboard.row().url("🌐 Translate", translationUrl) : keyboard
 }
