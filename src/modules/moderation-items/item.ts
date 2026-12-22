@@ -115,12 +115,14 @@ export function applyChange(
 }
 
 const MARKDOWN_LINK = /\[([^\]]+)\]\([^)]*\)/g
+const MARKDOWN_BOLD = /(?<!\\)\*/g
 const MARKDOWN_ESCAPE = /\\([_*[\]()~`>#+\-=|{}.!\\])/g
 
 /** A button's feedback as plain text: without the leading emoji, and without the MarkdownV2 of the log messages. */
 export function plainFeedback(feedback: string | undefined): string | null {
   const text = feedback
     ?.replace(MARKDOWN_LINK, "$1")
+    .replace(MARKDOWN_BOLD, "")
     .replace(MARKDOWN_ESCAPE, "$1")
     .replace(/^[^\p{L}\p{N}"“'(]+/u, "")
     .trim()

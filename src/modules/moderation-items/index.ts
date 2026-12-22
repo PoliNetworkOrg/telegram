@@ -156,7 +156,15 @@ export class ModerationItems extends Module<ModuleShared, { tgLogger: TgLogger; 
 
   private async read(id: string): Promise<ItemRecord | null> {
     const stored = await this.records.read(id)
-    return stored ? SuperJSON.parse<ItemRecord>(unseal(SEAL_PURPOSE, stored.sealed)) : null
+    if (!stored) return null
+    try {
+      return SuperJSON.parse<ItemRecord>(unseal(SEAL_PURPOSE, stored.sealed))
+    } catch (error) {
+      // Sealed with an earlier bot token: it can never be read again, so the item counts as lost.
+      logger.error({ err: error, id }, "[ModerationItems] Cannot open a record, forgetting it")
+      await this.records.delete(id)
+      return null
+    }
   }
 
   private async send(id: string): Promise<void> {

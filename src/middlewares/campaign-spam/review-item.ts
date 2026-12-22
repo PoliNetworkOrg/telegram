@@ -37,7 +37,7 @@ export function campaignReviewItem(id: string, review: CampaignSpamReview, evide
       suspicion,
       reasons: reasons.map((reason) => cut(reason, MAX_REASON)),
       topics,
-      hiddenLinks: (message?.hiddenLinks ?? []).slice(0, MAX_LINKS).map((link) => cut(link, MAX_LINK)),
+      hiddenLinks: [...new Set(message?.hiddenLinks)].slice(0, MAX_LINKS).map((link) => cut(link, MAX_LINK)),
       edit: message?.edit
         ? {
             originalText: message.edit.originalText === null ? null : cut(message.edit.originalText, MAX_TEXT),

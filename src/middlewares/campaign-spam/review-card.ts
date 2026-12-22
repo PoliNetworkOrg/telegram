@@ -17,7 +17,7 @@ const MAX_TRANSLATED_CHARACTERS = 120
 const HANDLE_PATTERN = /@\w{3,32}(?!\w)/gu
 const NON_LATIN_LETTER_PATTERN = /(?!\p{Script=Latin})\p{L}/u
 
-/** What the guard observed; shown to moderators once and never stored with the review state. */
+/** What the guard observed; shown to moderators on the card and in the dashboard, not kept in the review state. */
 export type CampaignReviewEvidence = {
   message?: {
     text: string

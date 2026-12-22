@@ -1,3 +1,4 @@
+import { TRPCClientError } from "@trpc/client"
 import type { Context } from "grammy"
 import type { Message } from "grammy/types"
 import { err, ok } from "neverthrow"
@@ -214,6 +215,34 @@ describe("moderation items", () => {
     expect(mocks.sync).not.toHaveBeenCalled()
   })
 
+  it("forgets a record it can no longer open, so the card ends in the dashboard", async () => {
+    const id = await openReport()
+    mocks.entries.set(`moderation-item:${id}`, { keepUntil: Date.now() + 60_000, sealed: "sealed-with-another-token" })
+    expect(await items.press({ itemId: id, action: "ban", actor })).toEqual({
+      status: "gone",
+      message: null,
+      item: null,
+    })
+    expect(mocks.ban).not.toHaveBeenCalled()
+    expect(mocks.entries.has(`moderation-item:${id}`)).toBe(false)
+  })
+
+  it("drops an update the backend refuses, and keeps one for a backend that does not know it yet", async () => {
+    const refusal = (code: string) =>
+      new TRPCClientError(code, { result: { error: { message: code, code: -1, data: { code } } } as never })
+    mocks.sync.mockRejectedValueOnce(refusal("BAD_REQUEST"))
+    await openReport()
+    expect(mocks.sync).toHaveBeenCalledOnce()
+
+    mocks.sync.mockRejectedValue(refusal("NOT_FOUND"))
+    const id = newKeyboardId()
+    await reportMenu(report, id)
+    await items.open(reportItem(id, report), { messageId: CARD_ID })
+    await vi.waitFor(() => expect(mocks.sync.mock.calls.length).toBeGreaterThan(1))
+    await items.stop()
+    expect([...mocks.pending]).toEqual([id])
+  })
+
   it("delivers after a restart what the backend had not received", async () => {
     mocks.sync.mockRejectedValue(new Error("backend down"))
     const id = newKeyboardId()
@@ -266,6 +295,7 @@ describe("item changes", () => {
       "This user has special roles so cannot be banned."
     )
     expect(plainFeedback("Check [here](https://t.me/c/1/2)")).toBe("Check here")
+    expect(plainFeedback("*BAN All ERROR\\!* 5 \\* 3")).toBe("BAN All ERROR! 5 * 3")
     expect(plainFeedback("☑️")).toBeNull()
     expect(plainFeedback(undefined)).toBeNull()
   })
