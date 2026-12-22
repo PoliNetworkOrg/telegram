@@ -214,6 +214,10 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<OpenReport
             // the same report can never start two network bans, not even across restarts
             `report-${ctx.callbackQuery.message?.message_id ?? ctx.callbackQuery.id}`
           )
+          if (result.alreadyBanned) {
+            await editReportMessage(data, ctx, "🚨 BAN ALL (already banned)")
+            return { ...settle(data, "ban_all"), feedback: `☑️ ${result.message}` }
+          }
           if (!result.started) return { feedback: `❌ ${result.message}` }
           await editReportMessage(data, ctx, "🚨 Start BAN ALL")
           return settle(data, "ban_all")

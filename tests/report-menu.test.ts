@@ -163,6 +163,27 @@ describe("report menu", () => {
     expect(answers[0]).toBe("☑️ The user is already banned")
   })
 
+  it("settles a report with BAN ALL when the user is already banned from all groups", async () => {
+    mocks.banAll.mockResolvedValue({ started: false, alreadyBanned: true, message: "Already banned from all groups" })
+    const { press, edits, answers } = await sendReport()
+    await press("BAN ALL", "Ada")
+    await press("BAN ALL", "Bob")
+
+    expect(mocks.banAll).toHaveBeenCalledOnce()
+    expect(edits).toHaveLength(1)
+    expect(edits[0]).toContain("BAN ALL \\(already banned\\)")
+    expect(answers).toEqual(["☑️ Already banned from all groups", "☑️ This report was already handled, or is too old"])
+  })
+
+  it("leaves the report open when BAN ALL cannot start", async () => {
+    mocks.banAll.mockResolvedValue({ started: false, message: "Try again later" })
+    const { press, edits, answers } = await sendReport()
+    await press("BAN ALL", "Ada")
+
+    expect(edits).toHaveLength(0)
+    expect(answers).toEqual(["❌ Try again later"])
+  })
+
   it("does not overlap the actions of two reports about the same user", async () => {
     const steps: string[] = []
     mocks.ban.mockImplementation(async () => {
