@@ -6,6 +6,7 @@ const state = vi.hoisted(() => ({
   add: vi.fn(),
   audit: vi.fn(),
   getJob: vi.fn(),
+  getJobs: vi.fn(),
   getGroups: vi.fn(),
   workers: new Map<string, (job: unknown) => Promise<unknown>>(),
 }))
@@ -19,6 +20,7 @@ vi.mock("bullmq", () => ({
   Queue: class {
     on() {}
     getJob = state.getJob
+    getJobs = state.getJobs
     async getJobCountByTypes() {
       return 0
     }
@@ -47,6 +49,7 @@ const banAll: BanAll = {
 beforeEach(() => {
   vi.clearAllMocks()
   state.getJob.mockResolvedValue(null)
+  state.getJobs.mockResolvedValue([])
   state.getGroups.mockResolvedValue([{ telegramId: -1001, hide: false }])
   state.add.mockResolvedValue(undefined)
   state.audit.mockResolvedValue(undefined)
@@ -95,5 +98,35 @@ describe("ban-all enqueue audit recovery", () => {
       updateProgress: vi.fn(async () => undefined),
     })
     expect(state.audit.mock.calls[1]).toEqual(state.audit.mock.calls[0])
+  })
+})
+
+describe("ban-all pending operations", () => {
+  const job = (type: BanAll["type"], timestamp: number, target: BanAll["target"] = 42) => ({
+    timestamp,
+    data: { banAll: { ...banAll, type, target }, messageId: timestamp },
+  })
+
+  it("joins a pending operation of the same type instead of duplicating it", async () => {
+    state.getJobs.mockResolvedValue([undefined, job("BAN", 1)])
+    expect(await new BanAllQueue().initiateBanAll(banAll, 99, "idp_permission")).toEqual({
+      alreadyExisted: true,
+      messageId: 1,
+    })
+    expect(state.add).not.toHaveBeenCalled()
+  })
+
+  it("can revert the latest pending operation", async () => {
+    state.getJobs.mockResolvedValue([job("BAN", 1), job("UNBAN", 2)])
+    expect(await new BanAllQueue().initiateBanAll(banAll, 99, "idp_permission")).toMatchObject({
+      alreadyExisted: false,
+    })
+    expect(state.add).toHaveBeenCalledOnce()
+  })
+
+  it("ignores operations on other users", async () => {
+    state.getJobs.mockResolvedValue([job("BAN", 1, { id: 43, is_bot: false, first_name: "Other" })])
+    expect(await new BanAllQueue().getPendingFlow(42)).toBeNull()
+    expect(await new BanAllQueue().getPendingFlow(43)).toMatchObject({ messageId: 1 })
   })
 })

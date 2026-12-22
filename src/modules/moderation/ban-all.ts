@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
 import { type ConnectionOptions, FlowProducer, type Job, Queue, Worker } from "bullmq"
-import { serviceBackend } from "@/backend"
 import { env } from "@/env"
 import { Module } from "@/lib/modules"
 import { logger } from "@/logger"
@@ -20,6 +19,7 @@ import {
   BAN_ALL_QUEUE_CONFIG as CONFIG,
   createBanAllFlow,
 } from "./ban-all-flow"
+import { getBanAllChatIds } from "./ban-all-guard"
 
 /**
  * Utility type that get the Worker type for a Job
@@ -123,8 +123,11 @@ export class BanAllQueue extends Module<ModuleShared> {
         }
       }
 
-      const allGroups = await serviceBackend.tg.groups.getAll.query()
-      const chats = allGroups.filter((g) => !g.hide).map((g) => g.telegramId)
+      // Two moderators can request the same operation at once: the second one joins the first.
+      const pending = await this.getPendingFlow(typeof banAll.target === "number" ? banAll.target : banAll.target.id)
+      if (pending?.banAll.type === banAll.type) return { alreadyExisted: true, messageId: pending.messageId }
+
+      const chats = await getBanAllChatIds()
       const outstandingJobs = await this.execQueue.getJobCountByTypes(
         "active",
         "waiting",
@@ -150,6 +153,25 @@ export class BanAllQueue extends Module<ModuleShared> {
 
   public async initiateBanAll(banAll: BanAll, messageId: number, basis: AuditBasis, idempotencyKey?: string) {
     return await this.enqueueBanAll(banAll, messageId, basis, idempotencyKey)
+  }
+
+  /** The most recent operation on this target that is still queued or running. */
+  public async getPendingFlow(targetId: number): Promise<BanAllFlow["data"] | null> {
+    const jobs = await this.orchestrateQueue.getJobs([
+      "active",
+      "waiting",
+      "waiting-children",
+      "delayed",
+      "prioritized",
+    ])
+    const latest = jobs
+      // BullMQ leaves a hole for a job removed during the lookup
+      .filter((job) => job?.data)
+      .filter(
+        ({ data: { banAll } }) => (typeof banAll.target === "number" ? banAll.target : banAll.target.id) === targetId
+      )
+      .sort((a, b) => b.timestamp - a.timestamp)[0]
+    return latest?.data ?? null
   }
 
   private async auditFlow(data: BanAllFlow["data"]): Promise<void> {

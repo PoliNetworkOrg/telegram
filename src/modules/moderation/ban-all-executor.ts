@@ -7,7 +7,7 @@ type ExecutorApi = Pick<ModuleShared["api"], "banChatMember" | "unbanChatMember"
 
 export type DeleteAllLastMessages = (userId: number, chatId: number) => Promise<void>
 
-function isPermanentTelegramError(error: unknown): error is GrammyError {
+export function isPermanentTelegramError(error: unknown): error is GrammyError {
   return error instanceof GrammyError && error.error_code >= 400 && error.error_code < 500 && error.error_code !== 429
 }
 
