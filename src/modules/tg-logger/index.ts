@@ -111,8 +111,9 @@ export class TgLogger extends Module<ModuleShared> {
           logger.warn({ e }, "[TgLogger:forward] Message(s) to forward not found")
         } else if (e.description.includes("MESSAGE_ID_INVALID")) {
           logger.warn({ e, chatId, messageIds }, "[TgLogger:forward] Message ID(s) is not valid for telegram API")
-        } else if (e.description.includes("messages can't be forwarded")) {
-          // service messages and protected content, nothing went wrong
+        } else if (e.description.includes("can't be forwarded")) {
+          // Nothing went wrong. Two wordings: "messages can't be forwarded" for service and protected messages,
+          // "message has protected content and can't be forwarded" when the whole chat is protected.
           logger.warn({ e, chatId, messageIds }, "[TgLogger:forward] Telegram does not allow forwarding the message(s)")
           return null
         } else {
@@ -124,6 +125,14 @@ export class TgLogger extends Module<ModuleShared> {
       }
     }
     return []
+  }
+
+  /** Explains in a topic why some messages have no forwarded copy there. */
+  private async logMissingCopy(topicId: number, count: number): Promise<Message | null> {
+    return await this.log(
+      topicId,
+      fmt(({ i }) => i`${count} message(s) without a copy: Telegram does not allow forwarding them`)
+    )
   }
 
   public async report(message: Message, reporter: User): Promise<REPORT_RESULT> {
@@ -145,7 +154,8 @@ export class TgLogger extends Module<ModuleShared> {
 
     if (!reportMsg) return "ERROR"
 
-    await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
+    const copies = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
+    if (!copies) await this.logMissingCopy(this.topics.actionRequired, 1)
     return "SENT"
   }
 
@@ -235,11 +245,8 @@ export class TgLogger extends Module<ModuleShared> {
 
     const logMessageIds = [sent.message_id, ...forwardedIds]
     if (unforwardableCount > 0) {
-      // they can still be deleted, so say why the log has no copy of them
-      const note = await this.log(
-        this.topics.deletedMessages,
-        fmt(({ i }) => i`${unforwardableCount} message(s) without a copy: Telegram does not allow forwarding them`)
-      )
+      // they can still be deleted
+      const note = await this.logMissingCopy(this.topics.deletedMessages, unforwardableCount)
       if (note) logMessageIds.push(note.message_id)
     } else if (forwardedIds.length === 0) {
       void this.shared.api.deleteMessage(this.groupId, sent.message_id).catch(() => {})
@@ -552,7 +559,8 @@ export class TgLogger extends Module<ModuleShared> {
           message: props.message,
         })
         await this.log(this.topics.grants, msg, { reply_markup: usageMenu, disable_notification: false })
-        await this.forward(this.topics.grants, props.chat.id, [props.message.message_id])
+        const copies = await this.forward(this.topics.grants, props.chat.id, [props.message.message_id])
+        if (!copies) await this.logMissingCopy(this.topics.grants, 1)
         return msg
       }
 
