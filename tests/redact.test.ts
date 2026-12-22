@@ -81,6 +81,7 @@ describe("bot token redaction", () => {
     // MarkdownV2 escapes would otherwise hide the token from these checks
     const [classified, unknown] = sendMessage.mock.calls.map(([, text]) => text.replaceAll("\\", ""))
     expect(classified).toContain("grammY HTTP Error")
+    expect(classified).toContain("ECONNREFUSED")
     expect(classified).not.toContain(SECRET)
     expect(unknown).toContain("[bot token]")
     expect(unknown).not.toContain(SECRET)
