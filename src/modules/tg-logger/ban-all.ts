@@ -45,9 +45,9 @@ export const getProgressText = (state: BanAll["state"]): string => {
 
   const processed = state.successCount + state.failedCount
   const remaining = state.jobCount - processed
-  const counters = `🟢 ${state.successCount}${spaces(10)}🔴 ${state.failedCount}`
+  const counters = `🟢 ${state.successCount}${spaces(6)}🔴 ${state.failedCount}`
 
-  if (remaining === 0) return fmt(({ n, b }) => n`${b`✅ Completed`}${spaces(10)}${counters}`)
+  if (remaining === 0) return fmt(({ n, b }) => n`${b`✅ Completed`}${spaces(6)}${counters}`)
 
   const progress = processed / state.jobCount
   const percent = (progress * 100).toFixed(1)
@@ -57,7 +57,7 @@ export const getProgressText = (state: BanAll["state"]): string => {
     ({ n, b, i }) => [
       n`${b`⚙️ In progress`} ${i`(${state.jobCount} groups)`}`,
       n`${unicodeProgressBar(progress, barLength)} ${percent}%`,
-      n`${counters}${spaces(10)}⏸️ ${remaining}`,
+      n`${counters}${spaces(6)}⏸️ ${remaining}`,
     ],
     { sep: "\n" }
   )
