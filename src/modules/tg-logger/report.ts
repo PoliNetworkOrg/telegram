@@ -7,6 +7,8 @@ import { logger } from "@/logger"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
 import { modules } from ".."
 import { Moderation, moderatorFor } from "../moderation"
+import type { ItemChange } from "../moderation-items"
+import { ITEM_MENU } from "../moderation-items/contract"
 
 export type Report = {
   message: Message & { from: User }
@@ -84,8 +86,10 @@ function isSettled(report: OpenReport, sanction: Sanction): boolean {
   return report.settledWith !== undefined && STRENGTH[report.settledWith] >= STRENGTH[sanction]
 }
 
-function settle(report: OpenReport, sanction: Sanction): { newData: OpenReport } {
-  return { newData: { ...report, settledWith: sanction } }
+const OUTCOMES = { delete: "deleted", kick: "kicked", ban: "banned", ban_all: "ban_all" } as const
+
+function settle(report: OpenReport, sanction: Sanction): { newData: OpenReport; outcome: ItemChange } {
+  return { newData: { ...report, settledWith: sanction }, outcome: { outcome: OUTCOMES[sanction] } }
 }
 
 /** The reported message, unless the action that settled the report has already deleted it. */
@@ -113,20 +117,22 @@ function authorizeReportAction(ctx: CallbackCtx<Context>, button: string, permis
  *
  * @param report - {@link Report}
  */
-export const reportMenu = MenuGenerator.getInstance<Context>().create<OpenReport>(
-  "report-command",
+export const reportMenu = MenuGenerator.getInstance<Context>().create<OpenReport, ItemChange>(
+  ITEM_MENU.report,
   (report) => report.message.from.id,
   [
     [
       {
+        id: "ignore",
         text: "✅ Ignore",
         cb: async ({ data, ctx }) => {
           if (data.settledWith) return ALREADY_HANDLED
           await editReportMessage(data, ctx, "✅ Ignore")
-          return { deleteData: true }
+          return { deleteData: true, outcome: { outcome: "ignored" } }
         },
       },
       {
+        id: "delete",
         text: "🗑 Del",
         cb: async ({ data, ctx }) => {
           if (!(await authorizeReportAction(ctx, "del", PERMISSION.messagesDelete)).allowed) return NOT_ALLOWED
@@ -148,6 +154,7 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<OpenReport
     ],
     [
       {
+        id: "kick",
         text: "👢 Kick",
         cb: async ({ data, ctx }) => {
           const authorization = await authorizeReportAction(ctx, "kick", PERMISSION.moderate)
@@ -162,7 +169,11 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<OpenReport
           )
           if (res.isErr() && res.error.code === "ALREADY_BANNED") {
             await editReportMessage(data, ctx, "👢 Kick (the user was already banned: the ban stays)")
-            return { ...settle(data, "ban"), feedback: `☑️ ${res.error.strError}` }
+            return {
+              ...settle(data, "ban"),
+              feedback: `☑️ ${res.error.strError}`,
+              outcome: { outcome: "already_banned" },
+            }
           }
           if (res.isErr())
             return {
@@ -174,6 +185,7 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<OpenReport
         },
       },
       {
+        id: "ban",
         text: "🚫 Ban",
         cb: async ({ data, ctx }) => {
           const authorization = await authorizeReportAction(ctx, "ban", PERMISSION.moderate)
@@ -199,6 +211,7 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<OpenReport
     ],
     [
       {
+        id: "ban_all",
         text: "🚨 Start BAN ALL 🚨",
         cb: async ({ data, ctx }) => {
           const authorization = await authorizeReportAction(ctx, "ban_all", PERMISSION.moderateGlobal)
@@ -225,5 +238,6 @@ export const reportMenu = MenuGenerator.getInstance<Context>().create<OpenReport
       },
     ],
   ],
-  () => ALREADY_HANDLED
+  () => ALREADY_HANDLED,
+  { onOutcome: (keyboardId, outcome, ctx) => modules.get("moderationItems").settle(keyboardId, outcome, ctx) }
 )
