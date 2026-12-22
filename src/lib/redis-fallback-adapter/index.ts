@@ -97,7 +97,8 @@ export class RedisFallbackAdapter<
     return `${this.prefix}:${k}`
   }
 
-  private ready(): boolean {
+  /** Whether Redis is reachable. While it is not, entries stored in Redis read as missing. */
+  ready(): boolean {
     return this.redisClient.isOpen && this.redisClient.isReady
   }
 

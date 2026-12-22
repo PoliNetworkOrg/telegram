@@ -138,6 +138,15 @@ describe("the latest operation on a target", () => {
     expect(state.add).not.toHaveBeenCalled()
   })
 
+  it("joins it from another report too, whose idempotency key is new", async () => {
+    state.getJobs.mockResolvedValue([job("BAN", 1)])
+    expect(await new BanAllQueue().initiateBanAll(banAll, 99, "idp_permission", "report-2")).toEqual({
+      alreadyExisted: true,
+      messageId: 1,
+    })
+    expect(state.add).not.toHaveBeenCalled()
+  })
+
   it("can revert the latest pending operation", async () => {
     state.getJobs.mockResolvedValue([job("BAN", 1), job("UNBAN", 2)])
     expect(await new BanAllQueue().initiateBanAll(banAll, 99, "idp_permission")).toMatchObject({

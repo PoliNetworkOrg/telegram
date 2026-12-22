@@ -99,51 +99,56 @@ async function handleDelete(ctx: CallbackCtx<Context>, data: GrantedMessage): Pr
  *
  * @param data - {@link GrantedMessage} grant info
  */
-export const grantMessageMenu = MenuGenerator.getInstance<Context>().create<GrantedMessage>("grants-message", [
+export const grantMessageMenu = MenuGenerator.getInstance<Context>().create<GrantedMessage>(
+  "grants-message",
+  ({ target }) => target.id,
   [
-    {
-      text: "🗑",
-      cb: async ({ ctx, data }) => {
-        if (data.deleted) return { feedback: "☑️ Message already deleted" }
-        const { error } = await handleDelete(ctx, data)
-        if (!error && data.interrupted) await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
-        return {
-          feedback: getFeedback(error) ?? "✅ Message deleted",
-          newData: !error ? { ...data, deleted: true } : undefined,
-        }
+    [
+      {
+        text: "🗑",
+        cb: async ({ ctx, data }) => {
+          if (data.deleted) return { feedback: "☑️ Message already deleted" }
+          const { error } = await handleDelete(ctx, data)
+          if (!error && data.interrupted) await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
+          return {
+            feedback: getFeedback(error) ?? "✅ Message deleted",
+            newData: !error ? { ...data, deleted: true } : undefined,
+          }
+        },
       },
-    },
-    {
-      text: "🛑",
-      cb: async ({ ctx, data }) => {
-        if (data.interrupted) return { feedback: "☑️ Grant already interrupted" }
-        const { error } = await handleInterrupt(ctx, data.target)
-        const noError = !error || error === "NOT_FOUND"
-        if (noError && data.deleted) await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
-        return {
-          feedback: getFeedback(error) ?? "✅ Grant Interrupted",
-          newData: noError ? { ...data, interrupted: true } : undefined,
-        }
+      {
+        text: "🛑",
+        cb: async ({ ctx, data }) => {
+          if (data.interrupted) return { feedback: "☑️ Grant already interrupted" }
+          const { error } = await handleInterrupt(ctx, data.target)
+          const noError = !error || error === "NOT_FOUND"
+          if (noError && data.deleted) await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
+          return {
+            feedback: getFeedback(error) ?? "✅ Grant Interrupted",
+            newData: noError ? { ...data, interrupted: true } : undefined,
+          }
+        },
       },
-    },
-  ],
-])
+    ],
+  ]
+)
 
 /**
  * Interactive menu for interacting with newly created grant.
  *
  * @param data - {@link User} granted grammy's User
  */
-export const grantCreatedMenu = MenuGenerator.getInstance<Context>().create<User>("grants-create", [
+export const grantCreatedMenu = MenuGenerator.getInstance<Context>().create<User>("grants-create", (user) => user.id, [
   [
     {
       text: "🛑 Interrupt",
       cb: async ({ ctx, data }) => {
         const { error } = await handleInterrupt(ctx, data)
         logger.info({ error }, "handleInterrupt error output in created menu")
-        if (!error || error === "NOT_FOUND")
-          await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
+        const interrupted = !error || error === "NOT_FOUND"
+        if (interrupted) await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
         return {
+          deleteData: interrupted,
           feedback: getFeedback(error) ?? "✅ Grant Interrupted",
         }
       },

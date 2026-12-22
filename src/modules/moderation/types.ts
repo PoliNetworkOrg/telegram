@@ -48,5 +48,11 @@ export type ModerationOutcome = {
 
 export type DeleteMessagesError = "DELETE_ERROR" | "NOT_FOUND" | "TOO_OLD"
 
-export type ModerationErrorCode = "CANNOT_MOD_YOURSELF" | "CANNOT_MOD_BOT" | "CANNOT_MOD_GROUPADMIN" | "PERFORM_ERROR"
+export type ModerationErrorCode =
+  | "CANNOT_MOD_YOURSELF"
+  | "CANNOT_MOD_BOT"
+  | "CANNOT_MOD_GROUPADMIN"
+  /** A stronger action is in force on the target, and this one would have replaced it. */
+  | "ALREADY_BANNED"
+  | "PERFORM_ERROR"
 export type ModerationError = ModerationOutcome & { code: ModerationErrorCode; fmtError: string; strError: string }

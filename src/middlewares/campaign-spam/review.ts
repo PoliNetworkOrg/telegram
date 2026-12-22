@@ -73,8 +73,21 @@ async function resolveReviewCard(ctx: CallbackCtx<Context>, action: string): Pro
   await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
 }
 
+/**
+ * The member under review, so that a review never overlaps with another action on the same user. A review that cannot
+ * be opened has no target: its button reports that, after authorizing the reviewer.
+ */
+function reviewTargetId(payload: string): number | null {
+  try {
+    return openCampaignSpamReview(payload, campaignSpamConfig.fingerprintSecret).target.id
+  } catch {
+    return null
+  }
+}
+
 const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<string>(
   "campaign-spam-review",
+  reviewTargetId,
   [
     [
       {

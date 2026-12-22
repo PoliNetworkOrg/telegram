@@ -441,12 +441,12 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           `Campaign spam: ${reasons.join(", ")}`
         )
         if (result.isErr()) {
-          logger.error(
-            { error: result.error, actorId: ctx.from.id, chatId: ctx.chatId },
-            "[CampaignSpam] Quarantine failed"
-          )
+          const { error } = result
+          if (error.code === "ALREADY_BANNED")
+            logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Author is already banned")
+          else logger.error({ error, actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Quarantine failed")
           // The message is deleted before the mute, so this copy may be the only one left.
-          if (evidenceId !== null && !result.error.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
+          if (evidenceId !== null && !error.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
           return
         }
 
