@@ -5,6 +5,9 @@ import {
   createCampaignFingerprintSecret,
   EMPTY_CAMPAIGN_REPUTATION,
   hasCampaignLure,
+  isCampaignProfileName,
+  isDistinctiveProfileName,
+  isLearnableCampaignSignature,
   isRiskyCampaignProfile,
   normalizeCampaignText,
   campaignIndicatorHash as protectedCampaignIndicatorHash,
@@ -187,6 +190,57 @@ describe("campaign spam classifier", () => {
         decision: "quarantine",
         reasons: ["campaign_lure"],
       })
+    }
+  })
+
+  it("quarantines disguised messages in any language", () => {
+    expect(classifyCampaignMessage(extractCampaignSignals({ text: "9Ooo+" }), EMPTY_CAMPAIGN_REPUTATION)).toEqual({
+      decision: "quarantine",
+      reasons: ["obfuscated_amount"],
+    })
+    const emojiWall = extractCampaignSignals({ text: "🔤".repeat(20), customEmojiCount: 20 })
+    expect(classifyCampaignMessage(emojiWall, EMPTY_CAMPAIGN_REPUTATION).decision).toBe("allow")
+    expect(classifyCampaignMessage(emojiWall, { ...EMPTY_CAMPAIGN_REPUTATION, freshUser: true })).toEqual({
+      decision: "quarantine",
+      reasons: ["emoji_wall", "fresh_user"],
+    })
+  })
+
+  it("quarantines bot-like behavior but not an advertising name alone", () => {
+    const signals = extractCampaignSignals({ text: "Buonasera a tutti" })
+    const classify = (context: Parameters<typeof classifyCampaignMessage>[2]) =>
+      classifyCampaignMessage(signals, EMPTY_CAMPAIGN_REPUTATION, context)
+
+    expect(classify({ editedIntoSpam: true })).toEqual({ decision: "quarantine", reasons: ["edited_into_spam"] })
+    expect(classify({ autoReply: true })).toEqual({ decision: "quarantine", reasons: ["auto_reply"] })
+    expect(classify({ campaignProfile: true }).decision).toBe("allow")
+    expect(classify({ campaignProfile: true, firstPost: true })).toEqual({
+      decision: "quarantine",
+      reasons: ["campaign_profile", "first_post"],
+    })
+  })
+
+  it("never lets an ordinary phrase become a network-wide ban signature", () => {
+    const isLearnable = (text: string) => isLearnableCampaignSignature(extractCampaignSignals({ text }))
+    for (const text of ["ciao", "9Ooo+", "Buonasera a tutti", "你好 @some_handle", "大家好，我是交换生"]) {
+      expect(isLearnable(text)).toBe(false)
+    }
+    expect(isLearnable("来收米")).toBe(true)
+    expect(isLearnable("想淦演员快点联系 @some_handle")).toBe(true)
+  })
+
+  it("treats only distinctive display names as shared-profile evidence", () => {
+    for (const name of ["A", "gg", "W", "Marco", "H H", "."]) expect(isDistinctiveProfileName(name)).toBe(false)
+    expect(isDistinctiveProfileName("Jane", "Example")).toBe(true)
+    expect(isDistinctiveProfileName("六百壹天")).toBe(true)
+  })
+
+  it("recognizes advertisements used as display names", () => {
+    for (const name of ["收益四位数", "唔活诗我", "玖Oo壹天", "著页🈶京喜", "TG号/飞机号/飞机会员"]) {
+      expect(isCampaignProfileName(name)).toBe(true)
+    }
+    for (const name of ["王小明", "清风明月", "微光", "Marco Rossi", "9Ooo"]) {
+      expect(isCampaignProfileName(name)).toBe(false)
     }
   })
 

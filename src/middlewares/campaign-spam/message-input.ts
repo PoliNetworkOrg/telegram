@@ -53,6 +53,7 @@ export function campaignMessageInput(message: Message): CampaignMessageInput {
     source: contact ? "contact" : content.source,
     contactPhoneNumber: contact?.phone_number,
     entityTypes: entities.map((entity) => entity.type),
+    customEmojiCount: entities.filter((entity) => entity.type === "custom_emoji").length,
     mentionedUserIds: entities.flatMap((entity) => (entity.type === "text_mention" ? [entity.user.id] : [])),
     linkUrls: linkedUrls(text, entities),
     buttonUrls: inlineKeyboard.buttonUrls,

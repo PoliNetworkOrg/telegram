@@ -6,12 +6,16 @@ import { logger } from "@/logger"
 import { modules } from "@/modules"
 import { automaticModerator, Moderation } from "@/modules/moderation"
 import { measureForkDuration, type TelemetryContextFlavor, TrackedMiddleware } from "@/modules/telemetry"
-import { RestrictPermissions } from "@/utils/chat"
+import { RestrictPermissions, stripChatId } from "@/utils/chat"
 import { duration } from "@/utils/duration"
+import { getText } from "@/utils/messages"
+import { isTooOldToDelete } from "@/utils/telegram-restriction"
 import { throttle } from "@/utils/throttle"
 import type { Context } from "@/utils/types"
 import { inspectMessageTrust } from "../message-trust"
+import { MessageUserStorage } from "../message-user-storage"
 import { hasActiveBanAll } from "./audit-history"
+import { isEditedIntoSpam, isInstantReply, isSuspiciousEdit } from "./behavior"
 import {
   CAMPAIGN_SPAM_MODEL_VERSION,
   type CampaignMessageSignals,
@@ -22,6 +26,8 @@ import {
   classifyCampaignMessage,
   extractCampaignSignals,
   isCampaignCandidate,
+  isCampaignProfileName,
+  isLearnableCampaignSignature,
 } from "./classifier"
 import { campaignMessageInput } from "./message-input"
 import {
@@ -32,8 +38,9 @@ import {
   campaignActorFromUser,
   shouldAutoReleasePendingMember,
 } from "./reputation"
-import { campaignSpamReviewKeyboard, campaignSpamReviewText } from "./review"
-import { type CampaignSpamReview, createCampaignSpamReview } from "./review-payload"
+import { campaignSpamReviewKeyboard } from "./review"
+import { type CampaignReviewEvidence, campaignSpamReviewCard } from "./review-card"
+import { type CampaignSpamReview, type CampaignSpamReviewDraft, createCampaignSpamReview } from "./review-payload"
 import { campaignSpamConfig } from "./runtime-config"
 import { campaignSpamReputation } from "./service"
 
@@ -76,6 +83,11 @@ type MessageContext<C extends Context> = Filter<
   C,
   "message:text" | "message:caption" | "message:contact" | "edited_message:text" | "edited_message:caption"
 >
+
+/** Automatic replies needed before a new account counts as a bot; one could be a lucky paste. */
+const AUTO_REPLY_THRESHOLD = 2
+
+type MessageEditEvidence = NonNullable<NonNullable<CampaignReviewEvidence["message"]>["edit"]>
 
 /** Rate-limits dependency failure logs while the guard fails open. */
 const reportDependencyError = throttle((error: unknown, operation: string) => {
@@ -189,23 +201,90 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     }
   }
 
-  /** Sends a review item to the action-required topic without blocking enforcement. */
-  private async queueReview(review: CampaignSpamReview, sourceMessage?: Message): Promise<boolean> {
+  /**
+   * Compares an edited message with the text first posted. The stored copy is never updated by edits, so it
+   * always holds the original.
+   */
+  private async inspectEdit(
+    ctx: MessageContext<C>,
+    signals: CampaignMessageSignals,
+    isNewMember: boolean
+  ): Promise<{ editedIntoSpam: boolean; evidence: MessageEditEvidence } | null> {
+    const message = ctx.editedMessage
+    if (!message || !isSuspiciousEdit(signals, isNewMember)) return null
+
+    const originalText = await MessageUserStorage.getInstance()
+      .get(ctx.chatId, message.message_id)
+      .then((stored) => stored?.message ?? null)
+      .catch((error: unknown) => {
+        reportDependencyError(error, "original message lookup")
+        return null
+      })
+    const originalSignals =
+      originalText === null
+        ? null
+        : extractCampaignSignals({ text: originalText }, campaignSpamConfig.fingerprintSecret)
+    return {
+      editedIntoSpam:
+        originalText !== null &&
+        originalSignals !== null &&
+        isEditedIntoSpam(
+          { text: originalText, signals: originalSignals },
+          { text: getText(message).text ?? "", signals },
+          isNewMember
+        ),
+      evidence: { originalText, secondsAfterPost: Math.max(0, (message.edit_date ?? message.date) - message.date) },
+    }
+  }
+
+  /** Detects accounts that keep answering people faster than anyone can type. */
+  private async isAutoReplying(ctx: MessageContext<C>, isNewMember: boolean): Promise<boolean> {
+    const message = ctx.message
+    const repliedTo = message?.reply_to_message
+    if (!isNewMember || !message || !repliedTo?.from) return false
+    if (repliedTo.from.is_bot || repliedTo.from.id === ctx.from.id) return false
+    if (!isInstantReply(getText(message).text ?? "", message.date - repliedTo.date)) return false
+
     try {
-      const keyboard = await campaignSpamReviewKeyboard(review)
-      const queued = await modules
+      const replies = await this.reputation.recordInstantReply(ctx.from.id, ctx.chatId, message.message_id)
+      return replies >= AUTO_REPLY_THRESHOLD
+    } catch (error) {
+      reportDependencyError(error, "instant reply recording")
+      return false
+    }
+  }
+
+  /** Sends a review item to the action-required topic without blocking enforcement. */
+  private async queueReview(
+    ctx: C,
+    review: CampaignSpamReview,
+    evidence: CampaignReviewEvidence,
+    evidenceId?: number | null
+  ): Promise<number | null> {
+    try {
+      const chatInviteLink = await ctx.api
+        .getChat(review.chat.id)
+        .then((chat) => chat.invite_link)
+        .catch(() => undefined)
+      const { first_name, last_name } = review.target
+      const keyboard = await campaignSpamReviewKeyboard(
+        review,
+        evidence.message?.text ?? `${first_name} ${last_name ?? ""}`
+      )
+      const cardMessageId = await modules
         .get("tgLogger")
-        .actionRequired(campaignSpamReviewText(review), keyboard, sourceMessage)
-      if (!queued) logger.error({ actorId: review.target.id }, "[CampaignSpam] Review could not be queued")
-      if (queued)
+        .actionRequired(campaignSpamReviewCard(review, { ...evidence, chatInviteLink }), keyboard, evidenceId)
+      if (cardMessageId === null)
+        logger.error({ actorId: review.target.id }, "[CampaignSpam] Review could not be queued")
+      else
         logger.info(
           { actorId: review.target.id, chatId: review.chat.id, reviewId: review.reviewId },
           "[CampaignSpam] Moderator review queued"
         )
-      return queued
+      return cardMessageId
     } catch (error) {
       reportDependencyError(error, "campaign review queue")
-      return false
+      return null
     }
   }
 
@@ -271,7 +350,17 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     ])
     const isNewMessage = ctx.update.message !== undefined
     const isFirstPost = pendingState !== null && isNewMessage
-    const classification = classifyCampaignMessage(signals, reputation, { firstPost: isFirstPost })
+    const isNewMember = pendingState !== null || reputation.freshUser
+    const [edit, autoReply] = await Promise.all([
+      this.inspectEdit(ctx, signals, isNewMember),
+      this.isAutoReplying(ctx, isNewMember),
+    ])
+    const classification = classifyCampaignMessage(signals, reputation, {
+      firstPost: isFirstPost,
+      editedIntoSpam: edit?.editedIntoSpam,
+      autoReply,
+      campaignProfile: isCampaignProfileName(ctx.from.first_name, ctx.from.last_name),
+    })
     this.recordMessageTelemetry(ctx, signals, classification.decision, classification.reasons, reputation, isFirstPost)
 
     if (classification.decision !== "allow" || isFirstPost || isCampaignCandidate(signals)) {
@@ -299,50 +388,105 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       return
     }
 
-    const reason = `Campaign spam: ${classification.reasons.join(", ")}`
     if (classification.decision === "quarantine") {
-      const review = createCampaignSpamReview({
-        source: "message",
-        target: ctx.from,
-        chat: ctx.chat,
-        reasons: classification.reasons,
-        signals: { signatureHash: signals.signatureHash },
-      })
-      try {
-        await this.reputation.runActorOperation(campaignActorFromUser(ctx.from), async (mutations) => {
-          await mutations.assertOwned()
-          const result = await Moderation.mute(
-            ctx.from,
-            ctx.chat,
-            automaticModerator(ctx.me),
-            duration.zod.parse(campaignSpamConfig.quarantineDuration),
-            [ctx.msg],
-            reason
-          )
-          if (result.isErr()) {
-            logger.error(
-              { error: result.error, actorId: ctx.from.id, chatId: ctx.chatId },
-              "[CampaignSpam] Quarantine failed"
-            )
-            return
-          }
-
-          logger.info(
-            { actorId: ctx.from.id, chatId: ctx.chatId, duration: campaignSpamConfig.quarantineDuration },
-            "[CampaignSpam] Message muted for review"
-          )
-          await mutations.markCurrentReview(ctx.chatId, review.reviewId)
-          if (!(await this.queueReview(review, ctx.msg))) {
-            await mutations.clearCurrentReview(ctx.chatId, review.reviewId)
-          }
-        })
-      } catch (error) {
-        reportDependencyError(error, "campaign quarantine")
-      }
+      await this.quarantine(ctx, ctx.chat, signals, reputation, classification.reasons, edit?.evidence)
       return
     }
 
-    await this.enforceBanAll(ctx, signals, reason)
+    await this.enforceBanAll(ctx, signals, `Campaign spam: ${classification.reasons.join(", ")}`)
+  }
+
+  /** Mutes the sender, deletes the message, and asks moderators to decide on what it said. */
+  private async quarantine(
+    ctx: MessageContext<C>,
+    chat: CampaignSpamReviewDraft["chat"],
+    signals: CampaignMessageSignals,
+    reputation: CampaignReputationSnapshot,
+    reasons: CampaignSpamReason[],
+    edit: MessageEditEvidence | undefined
+  ): Promise<void> {
+    const tgLogger = modules.get("tgLogger")
+    const input = campaignMessageInput(ctx.msg)
+    const review = createCampaignSpamReview({
+      source: "message",
+      target: ctx.from,
+      chat,
+      reasons,
+      signals: isLearnableCampaignSignature(signals) ? { signatureHash: signals.signatureHash } : undefined,
+    })
+
+    try {
+      await this.reputation.runActorOperation(campaignActorFromUser(ctx.from), async (mutations) => {
+        const previous = await mutations.openReview(ctx.chatId)
+        const attempts = (previous?.attempts ?? 0) + 1
+        const firstAttemptAt = previous?.firstAttemptAt ?? Date.now()
+        // Reviews often outlast the first short mute, so an account that comes back is held until someone decides.
+        const muteDuration = duration.zod.parse(
+          previous ? campaignSpamConfig.repeatQuarantineDuration : campaignSpamConfig.quarantineDuration
+        )
+
+        // The mute below deletes the message, and a deleted message can no longer be forwarded.
+        const evidenceId = await tgLogger.preserveEvidence(ctx.msg)
+        await mutations.assertOwned()
+        const result = await Moderation.mute(
+          ctx.from,
+          chat,
+          automaticModerator(ctx.me),
+          muteDuration,
+          [ctx.msg],
+          `Campaign spam: ${reasons.join(", ")}`
+        )
+        if (result.isErr()) {
+          logger.error(
+            { error: result.error, actorId: ctx.from.id, chatId: ctx.chatId },
+            "[CampaignSpam] Quarantine failed"
+          )
+          if (evidenceId !== null) await tgLogger.discardEvidence(evidenceId)
+          return
+        }
+
+        logger.info(
+          { actorId: ctx.from.id, chatId: ctx.chatId, duration: muteDuration.raw, attempts },
+          "[CampaignSpam] Message muted for review"
+        )
+        const cardMessageId = await this.queueReview(
+          ctx,
+          review,
+          {
+            message: {
+              text: input.text,
+              hiddenLinks: [...(input.linkUrls ?? []), ...(input.buttonUrls ?? [])].filter(
+                (url) => !input.text.includes(url)
+              ),
+              topics: signals.topics,
+              sentAt: ctx.msg.date * 1000,
+              undeletedUrl: isTooOldToDelete(ctx.msg)
+                ? `https://t.me/c/${stripChatId(ctx.chatId)}/${ctx.msg.message_id}`
+                : undefined,
+              edit,
+            },
+            attempts,
+            firstAttemptAt,
+            mutedUntil: muteDuration.date,
+            joinedAt: reputation.joinedAt,
+            distinctAuthors: reputation.slowDistinctAuthors,
+            distinctChats: reputation.slowDistinctChats,
+          },
+          evidenceId
+        )
+        if (cardMessageId === null) {
+          // An earlier card, if any, stays the current one, so moderators can still decide on this account.
+          if (evidenceId !== null) await tgLogger.discardEvidence(evidenceId)
+          return
+        }
+        // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
+        await mutations.markCurrentReview(ctx.chatId, review.reviewId)
+        await mutations.recordOpenReview(ctx.chatId, { cardMessageId, attempts, firstAttemptAt })
+        if (previous) await tgLogger.supersedeActionRequired(previous.cardMessageId, cardMessageId)
+      })
+    } catch (error) {
+      reportDependencyError(error, "campaign quarantine")
+    }
   }
 
   /** Restores normal permissions after an allowed first post. */
@@ -377,7 +521,9 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           return
         }
         logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Local ban applied")
-        await mutations.recordConfirmed(signals)
+        // A banned account that says "hi" must not teach the network that "hi" is spam.
+        if (isLearnableCampaignSignature(signals)) await mutations.recordConfirmed(signals)
+        else await mutations.recordDeniedActor()
         await this.reputation.clearPending(ctx.chatId, ctx.from.id).catch((error) => {
           reportDependencyError(error, "confirmed member pending-state cleanup")
         })
@@ -496,7 +642,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
           if (review) {
             await mutations.markCurrentReview(ctx.chat.id, review.reviewId)
-            if (!(await this.queueReview(review))) {
+            const evidence = { joinedAt: Date.now(), matchingProfiles: joinReputation?.profileAuthors }
+            if ((await this.queueReview(ctx, review, evidence)) === null) {
               await mutations.clearCurrentReview(ctx.chat.id, review.reviewId)
               await this.downgradeUndeliveredReview(
                 ctx,
@@ -628,7 +775,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
           if (review) {
             await mutations.markCurrentReview(ctx.chat.id, review.reviewId)
-            if (!(await this.queueReview(review))) {
+            const evidence = { joinedAt: Date.now(), matchingProfiles: joinReputation.profileAuthors }
+            if ((await this.queueReview(ctx, review, evidence)) === null) {
               await mutations.clearCurrentReview(ctx.chat.id, review.reviewId)
               await this.downgradeUndeliveredReview(
                 ctx,

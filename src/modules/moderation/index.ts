@@ -8,6 +8,7 @@ import { MessageUserStorage } from "@/middlewares/message-user-storage"
 import { groupMessagesByChat, RestrictPermissions } from "@/utils/chat"
 import { type Duration, duration } from "@/utils/duration"
 import { fmt, fmtUser } from "@/utils/format"
+import { isTooOldToDelete } from "@/utils/telegram-restriction"
 import { modules } from ".."
 import type { AuditType } from "../audit"
 import type {
@@ -18,10 +19,6 @@ import type {
   Moderator,
   PreDeleteResult,
 } from "./types"
-
-// Telegram does not allow bots to delete messages older than 48 hours, even as admins:
-// https://core.telegram.org/bots/api#deletemessage
-const DELETE_MAX_AGE_S = 48 * 60 * 60
 
 /** A person moderating through a command or menu that `decision` allowed. */
 export function moderatorFor(user: User, decision: Decision): Moderator {
@@ -284,12 +281,11 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
   ): Promise<Result<PreDeleteResult | null, DeleteMessagesError>> {
     if (messages.length === 0) return ok(null)
 
-    const minDate = Date.now() / 1000 - DELETE_MAX_AGE_S
-    const deletable = messages.filter((m) => m.date > minDate)
+    const deletable = messages.filter((m) => !isTooOldToDelete(m))
     if (deletable.length < messages.length) {
       logger.warn(
         {
-          tooOldMessages: messages.filter((m) => m.date <= minDate).map((m) => [m.chat.id, m.message_id]),
+          tooOldMessages: messages.filter(isTooOldToDelete).map((m) => [m.chat.id, m.message_id]),
           executor,
         },
         "[Moderation:deleteMessages] skipping message(s) older than 48h, bots cannot delete them"

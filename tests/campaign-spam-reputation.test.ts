@@ -272,6 +272,7 @@ class MemoryRedis implements CampaignRedis {
 const config: CampaignSpamConfig = {
   fingerprintSecret: CAMPAIGN_TEST_SECRET,
   quarantineDuration: "10m",
+  repeatQuarantineDuration: "1d",
   burstWindowSeconds: 600,
   burstAuthorThreshold: 3,
   burstChatThreshold: 2,
@@ -384,6 +385,57 @@ describe("campaign reputation", () => {
 
     await reputation.recordJoin(7)
     expect((await reputation.inspectAndRecord(signals, 7, -1001)).freshUser).toBe(true)
+  })
+
+  it("groups repeated attempts until the review is decided", async () => {
+    const actor = { id: 7, firstName: "Repeated Sender" }
+    const open = { cardMessageId: 55, attempts: 2, firstAttemptAt: now }
+
+    await reputation.runActorOperation(actor, async (mutations) => {
+      expect(await mutations.openReview(-1001)).toBeNull()
+      await mutations.markCurrentReview(-1001, "review-1")
+      await mutations.recordOpenReview(-1001, open)
+      expect(await mutations.openReview(-1001)).toEqual(open)
+      expect(await mutations.openReview(-1002)).toBeNull()
+
+      await mutations.clearCurrentReview(-1001, "an-older-review")
+      expect(await mutations.openReview(-1001)).toEqual(open)
+      await mutations.clearCurrentReview(-1001, "review-1")
+      expect(await mutations.openReview(-1001)).toBeNull()
+    })
+  })
+
+  it("counts instant replies only within the freshness window", async () => {
+    expect(await reputation.recordInstantReply(7, -1001, 1)).toBe(1)
+    expect(await reputation.recordInstantReply(7, -1001, 1)).toBe(1)
+    expect(await reputation.recordInstantReply(7, -1002, 1)).toBe(2)
+    expect(await reputation.recordInstantReply(8, -1001, 2)).toBe(1)
+    now += 86_401_000
+    expect(await reputation.recordInstantReply(7, -1001, 3)).toBe(1)
+  })
+
+  it("ignores generic display names shared with confirmed accounts", async () => {
+    const signals = extractCampaignSignals({ text: "来收米" })
+    for (const id of [1, 2, 3]) {
+      await reputation.recordConfirmed(signals, { id, firstName: "A" })
+      await reputation.recordConfirmed(signals, { id: id + 10, firstName: "六百壹天" })
+    }
+
+    expect(await reputation.inspectJoin({ id: 99, firstName: "A" })).toMatchObject({
+      confirmedProfile: false,
+      profileAuthors: 0,
+    })
+    expect(await reputation.inspectJoin({ id: 99, firstName: "六百壹天" })).toMatchObject({
+      confirmedProfile: true,
+      profileAuthors: 3,
+    })
+  })
+
+  it("reports when a fresh account joined", async () => {
+    const signals = extractCampaignSignals({ text: "ciao" })
+    expect((await reputation.inspectAndRecord(signals, 7, -1001)).joinedAt).toBeNull()
+    await reputation.recordJoin(7)
+    expect((await reputation.inspectAndRecord(signals, 7, -1001)).joinedAt).toBe(now)
   })
 
   it("keeps pending first-post state after event freshness expires", async () => {

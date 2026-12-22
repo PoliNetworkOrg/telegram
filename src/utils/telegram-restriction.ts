@@ -13,3 +13,12 @@ export function isTemporaryTelegramRestrictionDuration(value: string): boolean {
   const seconds = amount * RESTRICTION_UNITS[unit]
   return Number.isSafeInteger(seconds) && seconds >= 30 && seconds <= TELEGRAM_MAX_TEMPORARY_RESTRICTION_SECONDS
 }
+
+// Telegram does not allow bots to delete messages older than 48 hours, even as admins:
+// https://core.telegram.org/bots/api#deletemessage
+const DELETE_MAX_AGE_SECONDS = 48 * 60 * 60
+
+/** Tells whether only a human moderator can still delete this message. */
+export function isTooOldToDelete(message: { date: number }): boolean {
+  return message.date <= Date.now() / 1000 - DELETE_MAX_AGE_SECONDS
+}

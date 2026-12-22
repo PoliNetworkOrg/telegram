@@ -5,6 +5,7 @@ import {
   campaignIndicatorHash,
   EMPTY_CAMPAIGN_REPUTATION,
   isCampaignCandidate,
+  isDistinctiveProfileName,
   isRiskyCampaignProfile,
   profileFingerprint,
 } from "./classifier"
@@ -135,6 +136,13 @@ export type CampaignBanAllClaim =
   | { status: "completed" }
   | { status: "claimed"; token: string; idempotencyKey: string }
 
+/** The undecided review of one account in one chat, used to group its repeated attempts. */
+export type CampaignOpenReview = {
+  cardMessageId: number
+  attempts: number
+  firstAttemptAt: number
+}
+
 export type CampaignReleaseResult = "released" | "stale" | "not_released"
 export type CampaignPendingState = "first_post" | "review"
 
@@ -174,6 +182,8 @@ export type CampaignActorMutations = {
   clearCurrentReview(chatId: number, reviewId: string): Promise<void>
   isCurrentReview(chatId: number, reviewId: string): Promise<boolean>
   markCurrentReview(chatId: number, reviewId: string): Promise<void>
+  openReview(chatId: number): Promise<CampaignOpenReview | null>
+  recordOpenReview(chatId: number, review: CampaignOpenReview): Promise<void>
   recordConfirmed(signals: CampaignConfirmationSignals): Promise<void>
   recordDeniedActor(): Promise<void>
 }
@@ -231,6 +241,11 @@ export class CampaignReputation {
   /** Builds the per-chat pointer used to reject superseded review callbacks. */
   private currentReviewKey(chatId: number, actorId: number): string {
     return this.key("current-review", `${this.chatFingerprint(chatId)}:${this.userFingerprint(actorId)}`)
+  }
+
+  /** Builds the per-chat key grouping repeated attempts under one undecided review. */
+  private openReviewKey(chatId: number, actorId: number): string {
+    return this.key("open-review", `${this.chatFingerprint(chatId)}:${this.userFingerprint(actorId)}`)
   }
 
   /** Protects a random review ID before storing it as current-review state. */
@@ -507,12 +522,25 @@ export class CampaignReputation {
       distinctChats,
       slowDistinctAuthors,
       slowDistinctChats,
+      joinedAt: Number.isFinite(joinedAtMs) ? joinedAtMs : null,
     }
   }
 
   /** Returns only static indicators when Redis is unavailable. */
   configuredOnly(signals: CampaignMessageSignals, actorId: number): CampaignReputationSnapshot {
     return this.configuredSnapshot(signals, actorId)
+  }
+
+  /** Counts the instant replies an account sent within the freshness window, this one included. */
+  async recordInstantReply(actorId: number, chatId: number, messageId: number): Promise<number> {
+    const key = this.userKey("instant-replies", actorId)
+    const observedAt = this.now()
+    await this.client.zAdd(key, { score: observedAt, value: `${this.chatFingerprint(chatId)}:${messageId}` })
+    await Promise.all([
+      this.client.zRemRangeByScore(key, 0, observedAt - this.config.freshWindowSeconds * 1000),
+      this.client.expire(key, this.config.freshWindowSeconds),
+    ])
+    return this.client.zCard(key)
   }
 
   /** Marks an account as fresh for the configured first-post window. */
@@ -549,6 +577,18 @@ export class CampaignReputation {
         markCurrentReview: async (chatId, reviewId) => {
           await assertOwned()
           await this.markCurrentReviewUnlocked(chatId, actor.id, reviewId)
+        },
+        openReview: async (chatId) => {
+          await assertOwned()
+          return this.openReviewUnlocked(chatId, actor.id)
+        },
+        recordOpenReview: async (chatId, review) => {
+          await assertOwned()
+          await this.client.set(
+            this.openReviewKey(chatId, actor.id),
+            [review.cardMessageId, review.attempts, review.firstAttemptAt].join(":"),
+            { EX: this.config.evidenceRetentionSeconds }
+          )
         },
         recordConfirmed: async (signals) => {
           await assertOwned()
@@ -668,11 +708,12 @@ export class CampaignReputation {
     const profileUsersKey = this.key("profile-users", profile)
     const cutoff = this.now() - this.config.evidenceRetentionSeconds * 1000
     await this.client.zRemRangeByScore(profileUsersKey, 0, cutoff)
-    const [deniedUser, allowedUser, profileAuthors] = await Promise.all([
+    const [deniedUser, allowedUser, sameNameAuthors] = await Promise.all([
       this.client.exists(this.userKey("user", actor.id)),
       this.client.exists(this.userKey("user-allow", actor.id)),
       this.client.zCard(profileUsersKey),
     ])
+    const profileAuthors = isDistinctiveProfileName(actor.firstName, actor.lastName) ? sameNameAuthors : 0
     return {
       deniedUser:
         (this.config.deniedUserHashes.has(this.userFingerprint(actor.id)) && allowedUser === 0) || deniedUser > 0,
@@ -741,11 +782,21 @@ export class CampaignReputation {
     return (await this.client.get(this.currentReviewKey(chatId, actorId))) === this.reviewFingerprint(reviewId)
   }
 
+  /** Forgets a decided review together with the attempts it grouped, unless a newer one replaced it. */
   private async clearCurrentReviewUnlocked(chatId: number, actorId: number, reviewId: string): Promise<void> {
-    await this.client.eval(RELEASE_LEASE_SCRIPT, {
+    const cleared = await this.client.eval(RELEASE_LEASE_SCRIPT, {
       keys: [this.currentReviewKey(chatId, actorId)],
       arguments: [this.reviewFingerprint(reviewId)],
     })
+    if (Number(cleared) === 1) await this.client.del(this.openReviewKey(chatId, actorId))
+  }
+
+  private async openReviewUnlocked(chatId: number, actorId: number): Promise<CampaignOpenReview | null> {
+    const stored = await this.client.get(this.openReviewKey(chatId, actorId))
+    if (stored === null) return null
+    const [cardMessageId, attempts, firstAttemptAt] = stored.split(":").map(Number)
+    if (!cardMessageId || !attempts || !firstAttemptAt) return null
+    return { cardMessageId, attempts, firstAttemptAt }
   }
 
   /** Claims a short decision lease unless this review already completed. */

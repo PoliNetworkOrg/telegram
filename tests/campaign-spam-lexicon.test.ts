@@ -1,0 +1,61 @@
+import { describe, expect, it } from "vitest"
+import { compactCampaignText, matchCampaignTopics } from "@/middlewares/campaign-spam/lexicon"
+
+describe("campaign lexicon", () => {
+  it("removes handles, links, and the separators inserted between characters", () => {
+    expect(compactCampaignText("線·下.可.查·正·品 @some_handle https://t.me/x")).toBe("線下可查正品")
+    expect(compactCampaignText("１8*p m 仅需5K.。")).toBe("18pm仅需5k")
+  })
+
+  it.each([
+    ["小额有吗来 bc移分料子", "money_mule"],
+    ["莱收钱一天好几K", "money_mule"],
+    ["今天需馬收资 @some_bot", "money_mule"],
+    ["带傌徕收款 轻松带走几仟 @some_handle", "money_mule"],
+    ["周末去帮人家做群托赚点啊", "paid_groups"],
+    ["诚聘加群手进裙当天杰算 @some_handle", "paid_groups"],
+    ["聘裙演日结六百 @some_bot", "paid_groups"],
+    ["四位数收益", "easy_money"],
+    ["1.7.P?max入手只4k", "cheap_phones"],
+    ["16*pm 仅需2K 看简介", "cheap_phones"],
+    ["·一·臺·搞·3·K", "cheap_phones"],
+    ["h最.新·18·水.·果·僅·.需·五·千·多t", "cheap_phones"],
+    ["白资换赌姿，无套路 @some_handle", "gambling"],
+    ["开飞机会员", "accounts"],
+    ["抖音代刷 一天9千", "live_gifts"],
+    ["梅事干，点我主页瞧瞧或私", "profile_lure"],
+    ["凎活爪我", "private_work"],
+  ])("recognizes a real campaign message: %s", (text, topic) => {
+    const match = matchCampaignTopics(text)
+    expect(match.isLure).toBe(true)
+    expect(match.topics).toContain(topic)
+  })
+
+  it.each([
+    "大家好，我是交换生，请问今天的课程在哪个教室？",
+    "有人要加群吗？我们建了一个数据库课的学习群",
+    "谁能拉我进群，谢谢",
+    "出一台iPhone 15 Pro Max，仅需600欧，有意私聊",
+    "餐厅招兼职服务员，时薪8欧，有意私信",
+    "没事，找我就行",
+    "周末得闲，有人打羽毛球吗",
+    "可以用微信或者支付宝付款吗",
+    "学校什么时候收学费？",
+    "帮我收一下快递好吗，我不在家",
+    "手机收不到学校的验证码",
+    "单人间每天30欧，短租一个月",
+    "楼下水果店的水果好便宜",
+    "我做群演的经历写进简历合适吗",
+    "这个月家教赚了500欧",
+    "想学潜水，有人一起报名吗",
+    "今天直播间的讲座链接在哪",
+    "拼车去奥特莱斯，一个人二十欧",
+    "这些机器人天天发广告，好烦",
+  ])("does not treat ordinary student conversation as a lure: %s", (text) => {
+    expect(matchCampaignTopics(text).isLure).toBe(false)
+  })
+
+  it("ignores text without Han characters", () => {
+    expect(matchCampaignTopics("17 pro max, only 4k, cvv")).toEqual({ topics: [], isLure: false })
+  })
+})
