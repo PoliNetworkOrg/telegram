@@ -7,6 +7,7 @@ import { redis } from "@/redis"
 import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate, networkErrorCode } from "@/utils/bot-resilience"
 import { groupMessagesByChat, stripChatId } from "@/utils/chat"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
+import { redactBotToken } from "@/utils/redact"
 import type { ModuleShared } from "@/utils/types"
 import { after } from "@/utils/wait"
 import { modules } from ".."
@@ -648,7 +649,7 @@ export class TgLogger extends Module<ModuleShared> {
         msg = fmt(
           ({ b, codeblock, skip }) => [
             b`‼ Unknown Error`,
-            codeblock`${JSON.stringify(props.error, null, 2)}`,
+            codeblock`${redactBotToken(JSON.stringify(props.error, null, 2) ?? String(props.error))}`,
             skip`${contextFmt}`,
           ],
           {
