@@ -7,6 +7,8 @@ import { type CallbackCtx, MenuGenerator } from "@/lib/menu"
 import { logger } from "@/logger"
 import { modules } from ".."
 import { Moderation } from "../moderation"
+import type { ItemChange } from "../moderation-items"
+import { ITEM_MENU } from "../moderation-items/contract"
 
 type GrantedMessage = {
   message: Message
@@ -99,12 +101,13 @@ async function handleDelete(ctx: CallbackCtx<Context>, data: GrantedMessage): Pr
  *
  * @param data - {@link GrantedMessage} grant info
  */
-export const grantMessageMenu = MenuGenerator.getInstance<Context>().create<GrantedMessage>(
-  "grants-message",
+export const grantMessageMenu = MenuGenerator.getInstance<Context>().create<GrantedMessage, ItemChange>(
+  ITEM_MENU.granted_message,
   ({ target }) => target.id,
   [
     [
       {
+        id: "delete",
         text: "🗑",
         cb: async ({ ctx, data }) => {
           if (data.deleted) return { feedback: "☑️ Message already deleted" }
@@ -113,10 +116,12 @@ export const grantMessageMenu = MenuGenerator.getInstance<Context>().create<Gran
           return {
             feedback: getFeedback(error) ?? "✅ Message deleted",
             newData: !error ? { ...data, deleted: true } : undefined,
+            outcome: !error ? { done: "delete" } : undefined,
           }
         },
       },
       {
+        id: "interrupt",
         text: "🛑",
         cb: async ({ ctx, data }) => {
           if (data.interrupted) return { feedback: "☑️ Grant already interrupted" }
@@ -126,11 +131,14 @@ export const grantMessageMenu = MenuGenerator.getInstance<Context>().create<Gran
           return {
             feedback: getFeedback(error) ?? "✅ Grant Interrupted",
             newData: noError ? { ...data, interrupted: true } : undefined,
+            outcome: noError ? { done: "interrupt" } : undefined,
           }
         },
       },
     ],
-  ]
+  ],
+  undefined,
+  { onOutcome: (keyboardId, outcome, ctx) => modules.get("moderationItems").settle(keyboardId, outcome, ctx) }
 )
 
 /**

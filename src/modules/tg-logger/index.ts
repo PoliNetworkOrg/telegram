@@ -1,5 +1,6 @@
 import { GrammyError, InlineKeyboard } from "grammy"
 import type { Message, MessageEntity, User } from "grammy/types"
+import { newKeyboardId } from "@/lib/menu"
 import { Module } from "@/lib/modules"
 import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
@@ -15,6 +16,7 @@ import { BanAllQueueCapacityError } from "../moderation/ban-all-flow"
 import { findBanAllRejection } from "../moderation/ban-all-guard"
 import { type BanAllEntryPoint, isBanAllImmune } from "../moderation/ban-all-immunity"
 import type { ModerationAction, Moderator, PreDeleteResult } from "../moderation/types"
+import { grantedMessageItem, reportItem } from "../moderation-items/item"
 import { type BanAll, getBanAllText } from "./ban-all"
 import { grantCreatedMenu, grantMessageMenu } from "./grants"
 import { getReportText, type Report, reportMenu } from "./report"
@@ -149,13 +151,15 @@ export class TgLogger extends Module<ModuleShared> {
 
     const report: Report = { message, reporter } as Report
     const reportText = getReportText(report, invite_link)
-    const reply_markup = await reportMenu(report)
+    const itemId = newKeyboardId()
+    const reply_markup = await reportMenu(report, itemId)
     const reportMsg = await this.log(this.topics.actionRequired, reportText, {
       reply_markup,
       disable_notification: false,
     })
 
     if (!reportMsg) return "ERROR"
+    await modules.get("moderationItems").open(reportItem(itemId, report), { messageId: reportMsg.message_id })
 
     const copies = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
     if (!copies) await this.logMissingCopy(this.topics.actionRequired, 1)
@@ -583,14 +587,22 @@ export class TgLogger extends Module<ModuleShared> {
           ],
           { sep: "\n" }
         )
-        const usageMenu = await grantMessageMenu({
-          target: props.from,
-          interrupted: false,
-          deleted: false,
-          chatId: props.chat.id,
-          message: props.message,
-        })
-        await this.log(this.topics.grants, msg, { reply_markup: usageMenu, disable_notification: false })
+        const itemId = newKeyboardId()
+        const usageMenu = await grantMessageMenu(
+          {
+            target: props.from,
+            interrupted: false,
+            deleted: false,
+            chatId: props.chat.id,
+            message: props.message,
+          },
+          itemId
+        )
+        const card = await this.log(this.topics.grants, msg, { reply_markup: usageMenu, disable_notification: false })
+        if (card)
+          await modules
+            .get("moderationItems")
+            .open(grantedMessageItem(itemId, props.message, props.from), { messageId: card.message_id })
         const copies = await this.forward(this.topics.grants, props.chat.id, [props.message.message_id])
         if (!copies) await this.logMissingCopy(this.topics.grants, 1)
         return msg

@@ -18,39 +18,49 @@ const CONSTANTS = {
 }
 
 export type CallbackCtx<C extends Context> = Filter<C, "callback_query:data">
-type Callback<T, C extends Context> = (params: {
+type Callback<T, C extends Context, O = never> = (params: {
   data: T
   ctx: CallbackCtx<C>
-}) => MaybePromise<{ deleteData?: boolean; feedback?: string; newData?: T } | null>
+}) => MaybePromise<{ deleteData?: boolean; feedback?: string; newData?: T; outcome?: O } | null>
 
-type MenuButton<T, C extends Context> = {
+type MenuButton<T, C extends Context, O = never> = {
+  /** Names the button for {@link MenuGenerator.pressButton}. */
+  id?: string
   text: string
-  cb: Callback<T, C>
+  cb: Callback<T, C, O>
 }
 
 /** The id of the user the buttons act on, or `null` when it cannot be told from the data. */
 type GetTarget<T> = (data: T) => number | null
 
-type MenuOptions = {
+type MenuOptions<C extends Context = Context, O = never> = {
   ttlSeconds?: number
+  /** Called when a callback returns an `outcome`, i.e. what its action changed, before the next action on the target. */
+  onOutcome?: (keyboardId: string, outcome: O, ctx: CallbackCtx<C>) => Promise<void>
 }
 
 type PressOutcome =
-  | { status: "done"; feedback?: string }
+  /** The callback ran; `changed` tells an action that took effect from one that was refused. */
+  | { status: "done"; feedback?: string; changed: boolean }
   /** The data was consumed by an earlier press, or expired. */
   | { status: "gone" }
   /** The data cannot be read now, but may still be there. */
   | { status: "unavailable" }
 
-class Menu<T, C extends Context = Context> {
+/** The id of a keyboard about to be created, for a caller that must know it. */
+export function newKeyboardId(): string {
+  return nanoid(CONSTANTS.hashLen)
+}
+
+class Menu<T, C extends Context = Context, O = never> {
   private dataStorage: RedisFallbackAdapter<T>
 
   constructor(
     private hashedId: string,
     private getTarget: GetTarget<T>,
-    private items: MenuButton<T, C>[][],
+    private items: MenuButton<T, C, O>[][],
     public onExpiredButtonPress?: Callback<null, C>,
-    options: MenuOptions = {}
+    private options: MenuOptions<C, O> = {}
   ) {
     this.dataStorage = new RedisFallbackAdapter({
       redis,
@@ -59,10 +69,8 @@ class Menu<T, C extends Context = Context> {
     })
   }
 
-  async generateKeyboard(data: T): Promise<InlineKeyboard> {
-    // this Id is unique to the message to which the inlineKeyboard is attached
-    // this means that it is unique to the message itself
-    const keyboardId = nanoid(CONSTANTS.hashLen)
+  /** `keyboardId` is unique to the message to which the inline keyboard is attached. */
+  async generateKeyboard(data: T, keyboardId: string): Promise<InlineKeyboard> {
     await this.dataStorage.write(keyboardId, data)
 
     const keyboard = new InlineKeyboard()
@@ -79,13 +87,17 @@ class Menu<T, C extends Context = Context> {
     return keyboard
   }
 
-  getButton(row: number, col: number): MenuButton<T, C> | undefined {
+  getButton(row: number, col: number): MenuButton<T, C, O> | undefined {
     return this.items[row]?.[col]
+  }
+
+  findButton(id: string): MenuButton<T, C, O> | undefined {
+    return this.items.flat().find((button) => button.id === id)
   }
 
   /** Runs a button when no other action on the same target is running. */
   async press(
-    button: MenuButton<T, C>,
+    button: MenuButton<T, C, O>,
     ctx: CallbackCtx<C>,
     keyboardId: string,
     targets: KeyedQueue
@@ -102,7 +114,7 @@ class Menu<T, C extends Context = Context> {
    * Works like a database transaction: it reads the current data, acts on it and saves the outcome. If the callback
    * throws nothing is saved, so the button can be pressed again.
    */
-  private async act(button: MenuButton<T, C>, ctx: CallbackCtx<C>, keyboardId: string): Promise<PressOutcome> {
+  private async act(button: MenuButton<T, C, O>, ctx: CallbackCtx<C>, keyboardId: string): Promise<PressOutcome> {
     const data = await this.dataStorage.read(keyboardId)
     if (!data) return this.missingData()
 
@@ -114,7 +126,12 @@ class Menu<T, C extends Context = Context> {
       // the action has already run, reporting it as failed would invite to repeat it
       logger.error({ err: error, keyboardId }, "[MenuGen] Cannot save the outcome of an action")
     }
-    return { status: "done", feedback: result?.feedback }
+    const outcome = result?.outcome
+    if (outcome !== undefined)
+      await this.options.onOutcome?.(keyboardId, outcome, ctx).catch((error: unknown) => {
+        logger.error({ err: error, keyboardId }, "[MenuGen] Cannot report the outcome of an action")
+      })
+    return { status: "done", feedback: result?.feedback, changed: outcome !== undefined }
   }
 
   private missingData(): PressOutcome {
@@ -179,7 +196,7 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
   }
 
   private composer: Composer<C> = new Composer<C>()
-  private menus: Map<string, Menu<unknown>> = new Map()
+  private menus: Map<string, Menu<unknown, Context, unknown>> = new Map()
   /**
    * One queue per target. It can live in memory because a single instance of the bot receives the updates, and a
    * press left pending by a restart must not run later on its own.
@@ -225,7 +242,7 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
 
   private static async showOutcome(
     ctx: CallbackCtx<Context>,
-    menu: Menu<unknown>,
+    menu: Menu<unknown, Context, unknown>,
     outcome: PressOutcome
   ): Promise<void> {
     switch (outcome.status) {
@@ -248,6 +265,20 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
   }
 
   /**
+   * Presses a button on behalf of someone who is not on Telegram: the same callback, in the same queue. The caller
+   * builds `ctx` as if the button came from the message it is on, and shows the outcome.
+   *
+   * @param menuId - The id the menu was created with.
+   * @param keyboardId - The id the keyboard was created with, see {@link newKeyboardId}.
+   */
+  async pressButton(menuId: string, keyboardId: string, buttonId: string, ctx: CallbackCtx<C>): Promise<PressOutcome> {
+    const menu = this.menus.get(nanohash(menuId, CONSTANTS.hashLen))
+    const button = menu?.findButton(buttonId)
+    if (!menu || !button) throw new Error(`[MenuGen] Menu ${menuId} has no button ${buttonId}`)
+    return await menu.press(button, ctx, keyboardId, this.targets)
+  }
+
+  /**
    * Creates an inline keyboard in which buttons have specific callbacks.
    *
    * Presses run like database transactions: two actions on the same target never overlap, even from different
@@ -255,6 +286,7 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
    * matter must return `deleteData`, or record it in `newData`, so that a press already waiting in the queue knows.
    *
    * @typeParam T - The type of the data associated with each menu instance.
+   * @typeParam O - What a callback may return as `outcome`, for `options.onOutcome`.
    * @param id - A unique identifier for the menu, used to generate a hash for distinguishing different menus.
    * @param getTarget - Returns the user the buttons act on, given the menu data.
    * @param items - A 2D array representing the grid layout of the menu buttons, where
@@ -264,25 +296,25 @@ export class MenuGenerator<C extends Context> implements MiddlewareObj<C> {
    * @param onExpiredButtonPress - Optional callback executed when a button is pressed but the
    *   associated data is no longer available (e.g., expired, or deleted by an earlier press). Returns an optional
    *   string if you want to display a specific alert to the user.
-   * @param options - Optional callback-data retention in seconds.
+   * @param options - Optional callback-data retention in seconds, and a hook on the outcomes.
    * @returns A function that, given data of type T, returns a Promise resolving to an InlineKeyboard.
    */
-  create<T>(
+  create<T, O = never>(
     id: string,
     getTarget: GetTarget<T>,
-    items: MenuButton<T, C>[][],
+    items: MenuButton<T, C, O>[][],
     onExpiredButtonPress?: Callback<null, C>,
-    options?: MenuOptions
-  ): (data: T) => Promise<InlineKeyboard> {
+    options?: MenuOptions<C, O>
+  ): (data: T, keyboardId?: string) => Promise<InlineKeyboard> {
     const hash = nanohash(id, CONSTANTS.hashLen)
     if (this.menus.has(hash)) {
       // not the best solution, but it works
       throw new Error(`[MenuGen] Menu with id ${id} already exists`)
     }
 
-    const menu = new Menu<T, C>(hash, getTarget, items, onExpiredButtonPress, options)
-    this.menus.set(hash, menu as Menu<unknown>)
-    return (data: T) => menu.generateKeyboard(data)
+    const menu = new Menu<T, C, O>(hash, getTarget, items, onExpiredButtonPress, options)
+    this.menus.set(hash, menu as unknown as Menu<unknown, Context, unknown>)
+    return (data: T, keyboardId = newKeyboardId()) => menu.generateKeyboard(data, keyboardId)
   }
 
   middleware() {

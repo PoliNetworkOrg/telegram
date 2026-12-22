@@ -11,13 +11,14 @@ const mocks = vi.hoisted(() => ({
   kick: vi.fn(),
   deleteMessages: vi.fn(),
   authorizeAction: vi.fn(),
+  settle: vi.fn(async () => {}),
 }))
 
 vi.mock("@/logger", () => ({ logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 vi.mock("@/redis", () => ({ redis: {} }))
 vi.mock("@/backend", () => ({ backendFor: vi.fn(), backendAs: vi.fn() }))
 vi.mock("@/access", () => ({ authorizeAction: mocks.authorizeAction, PERMISSION: {} }))
-vi.mock("@/modules", () => ({ modules: { get: () => ({ banAll: mocks.banAll }) } }))
+vi.mock("@/modules", () => ({ modules: { get: () => ({ banAll: mocks.banAll, settle: mocks.settle }) } }))
 vi.mock("@/modules/moderation", () => ({
   Moderation: { ban: mocks.ban, kick: mocks.kick, deleteMessages: mocks.deleteMessages },
   moderatorFor: (user: unknown) => ({ user, basis: "idp_permission" }),
@@ -86,9 +87,13 @@ async function sendReport({ editFails = false, cardId = CARD_ID } = {}) {
   return { press, answers, edits }
 }
 
+/** What the dashboard was told, in order. */
+const outcomes = () => mocks.settle.mock.calls.map((call: unknown[]) => call[1])
+
 describe("report menu", () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    mocks.settle.mockResolvedValue(undefined)
     mocks.entries.clear()
     mocks.authorizeAction.mockResolvedValue({ allowed: true, basis: "idp_permission" })
     mocks.banAll.mockResolvedValue({ started: true, message: "started" })
@@ -106,6 +111,7 @@ describe("report menu", () => {
     expect(edits).toHaveLength(1)
     expect(edits[0]).toContain("Ada")
     expect(answers).toEqual(["", "☑️ This report was already handled, or is too old"])
+    expect(outcomes()).toEqual([{ outcome: "ban_all" }])
   })
 
   it("does not ban after another moderator ignored the report", async () => {
@@ -126,6 +132,7 @@ describe("report menu", () => {
 
     expect(runs).toHaveBeenCalledOnce()
     expect(edits.at(-1)).toContain("Bob")
+    expect(outcomes()).toHaveLength(2)
   })
 
   it.each([
@@ -161,6 +168,7 @@ describe("report menu", () => {
     expect(edits).toHaveLength(1)
     expect(edits[0]).toContain("already banned")
     expect(answers[0]).toBe("☑️ The user is already banned")
+    expect(outcomes()).toEqual([{ outcome: "already_banned" }])
   })
 
   it("settles a report with BAN ALL when the user is already banned from all groups", async () => {
@@ -221,5 +229,6 @@ describe("report menu", () => {
 
     expect(mocks.ban).toHaveBeenCalledTimes(2)
     expect(answers).toEqual(["❌ You cannot moderate a group admin", "❌ You don't have enough permissions", ""])
+    expect(outcomes()).toEqual([{ outcome: "banned" }])
   })
 })
