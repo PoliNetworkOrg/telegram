@@ -68,7 +68,7 @@ evidence is stored.
 Examples:
 
 - Match and quarantine: `来收米 日入9K`, `上车吃肉🧧`, or a contact named `PG电子来注册送28U`.
-- Match on a restricted first post: Han text containing an `@mention`, `t.me` link, or inline button.
+- Match on a first post: Han text containing an `@mention`, `t.me` link, or inline button.
 - Match and BanAll: the same normalized campaign signature from 4 authors in 2 chats over 4 hours.
 - Do not match: `大家好，我是交换生，请问今天的课程在哪个教室？`.
 - Do not match: an established member sharing a contact named `王小明`.
@@ -106,18 +106,18 @@ Persisted identifiers use versioned HMAC-SHA-256 fingerprints keyed by the exist
 starts a fresh learned-reputation fingerprint space; BanAll audit history still applies. Review callback state is authenticated and encrypted before the menu adapter stores it.
 
 The bot needs `can_invite_users` and `can_restrict_members` in every managed
-group. The bot gives ordinary requested and direct joins text-only permissions. An
-ordinary first-post restriction lasts for up to seven days and is removed after the first allowed message, so waiting
-beyond the freshness window does not bypass first-post review. The gate declines exact campaign user IDs and exact
+group. Ordinary requested and direct joins keep the permissions of the group. For up to
+seven days the bot remembers that they have not written yet, so waiting beyond the freshness window does not bypass the
+stricter check on the first message. The gate declines exact campaign user IDs and exact
 display-name fingerprints repeated by three confirmed campaign accounts. A no-username profile containing several
 campaign markers stays read-only for moderator review; a partial exact match may write text only. One benign post and
 the ordinary timeout cannot clear either review hold. Names that many people share, such as `A`, `gg`, or a single first name, never
 count as a match. Review permissions, callback data, pending state, and replay protection share a
-bounded 365-day lifecycle. If the review item cannot be delivered, the account falls back to the ordinary first-post
-path. Profile metadata alone never triggers an automatic decline.
+bounded 365-day lifecycle. If the review item cannot be delivered, the restriction is lifted and the account follows the
+ordinary first-post path. Profile metadata alone never triggers an automatic decline.
 
 Console logs use the `[CampaignSpam]` prefix through the existing Pino logger. They report startup, suspicious and
-first-post classifications with reasons and cross-chat counts, join decisions and restrictions, first-post releases,
+first-post classifications with reasons and cross-chat counts, join decisions and restrictions, passed first-post checks,
 review delivery, local bans, network BanAll starts, moderator decisions, and dependency failures. Identifiers let
 operators correlate actions without logging raw message text, contact details, or the fingerprint secret.
 

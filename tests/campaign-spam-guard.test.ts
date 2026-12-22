@@ -21,7 +21,8 @@ vi.mock("@/backend", () => {
   }
   return { serviceBackend: client, backendFor: () => client }
 })
-vi.mock("@/modules", () => ({ modules: { get: () => ({ actionRequired: vi.fn(async () => 71) }) } }))
+const { actionRequired } = vi.hoisted(() => ({ actionRequired: vi.fn<() => Promise<number | null>>(async () => 71) }))
+vi.mock("@/modules", () => ({ modules: { get: () => ({ actionRequired }) } }))
 vi.mock("@/modules/moderation", () => ({ Moderation: {} }))
 vi.mock("@/modules/telemetry", async () => import("@/modules/telemetry/middleware"))
 vi.mock("@/middlewares/campaign-spam/review", () => ({ campaignSpamReviewKeyboard: vi.fn() }))
@@ -30,6 +31,7 @@ vi.mock("@/middlewares/campaign-spam/service", () => ({
     inspectJoin: vi.fn(),
     runActorOperation: vi.fn(),
     recordJoin: vi.fn(),
+    pendingState: vi.fn(),
     markPending: vi.fn(),
     clearPending: vi.fn(),
   },
@@ -74,22 +76,18 @@ beforeEach(() => {
 })
 
 describe("always-active campaign join gate", () => {
-  it("approves and restricts ordinary joins without feature environment settings", async () => {
+  it("approves ordinary joins with the permissions of the group and marks their first post for checking", async () => {
     const ctx = joinContext()
     vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
       operation({ assertOwned: vi.fn().mockResolvedValue(undefined) } as never)
     )
     await new CampaignSpamGuard().middleware()(ctx, async () => {})
     expect(ctx.api.approveChatJoinRequest).toHaveBeenCalledWith(chat.id, user.id)
-    expect(ctx.api.restrictChatMember).toHaveBeenCalledWith(
-      chat.id,
-      user.id,
-      expect.objectContaining({ can_send_messages: true, can_send_photos: false }),
-      expect.objectContaining({ use_independent_chat_permissions: true })
-    )
+    expect(ctx.api.restrictChatMember).not.toHaveBeenCalled()
+    expect(campaignSpamReputation.markPending).toHaveBeenCalledWith(chat.id, user.id, "first_post")
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({ actorId: user.id, pendingState: "first_post" }),
-      "[CampaignSpam] Join approved and restricted"
+      "[CampaignSpam] Join approved"
     )
   })
 
@@ -117,6 +115,61 @@ describe("always-active campaign join gate", () => {
       expect.objectContaining({ can_send_messages: canWrite, can_send_photos: false }),
       expect.anything()
     )
+  })
+
+  it("lifts the hold when the review cannot be delivered, keeping the first-post check", async () => {
+    const ctx = joinContext()
+    vi.spyOn(ctx.api, "getChat").mockResolvedValue({} as never)
+    actionRequired.mockResolvedValueOnce(null)
+    vi.mocked(campaignSpamReputation.inspectJoin).mockResolvedValue({
+      deniedUser: false,
+      confirmedProfile: false,
+      profileAuthors: 0,
+      riskyProfile: true,
+    })
+    vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
+      operation({
+        assertOwned: vi.fn(async () => {}),
+        markCurrentReview: vi.fn(async () => {}),
+        clearCurrentReview: vi.fn(async () => {}),
+      } as never)
+    )
+    await new CampaignSpamGuard().middleware()(ctx, async () => {})
+    expect(ctx.api.restrictChatMember).toHaveBeenLastCalledWith(
+      chat.id,
+      user.id,
+      expect.objectContaining({ can_send_messages: true, can_send_photos: true })
+    )
+    expect(campaignSpamReputation.markPending).toHaveBeenLastCalledWith(chat.id, user.id, "first_post")
+  })
+
+  it.each([
+    { state: "first_post", restrictions: 0 },
+    { state: "review", restrictions: 1 },
+  ] as const)("replays $state on a join-request member update", async ({ state, restrictions }) => {
+    const update: Update = {
+      update_id: 2,
+      chat_member: {
+        chat,
+        from: user,
+        date: 1,
+        old_chat_member: { status: "left", user },
+        new_chat_member: { status: "member", user },
+        via_join_request: true,
+      },
+    }
+    const ctx = new GrammyContext(update, new Api("test"), bot) as TelemetryContextFlavor<Context>
+    ctx.point = new Point("test")
+    ctx.stackTimes = {}
+    vi.spyOn(ctx.api, "restrictChatMember").mockResolvedValue(true)
+    vi.mocked(campaignSpamReputation.pendingState).mockResolvedValue(state)
+    vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
+      operation({ assertOwned: vi.fn(async () => {}) } as never)
+    )
+    await new CampaignSpamGuard().middleware()(ctx, async () => {})
+    await vi.waitFor(() => expect(campaignSpamReputation.runActorOperation).toHaveBeenCalledOnce())
+    expect(ctx.api.restrictChatMember).toHaveBeenCalledTimes(restrictions)
+    expect(campaignSpamReputation.markPending).not.toHaveBeenCalled()
   })
 
   it("resolves a join request when the actor lease is busy", async () => {

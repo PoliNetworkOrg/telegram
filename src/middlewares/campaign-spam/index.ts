@@ -1,4 +1,4 @@
-import type { Filter } from "grammy"
+import type { Api, Filter } from "grammy"
 import type { ChatPermissions, Message } from "grammy/types"
 import { hasPermission, PERMISSION, resolveOne } from "@/access"
 import { serviceBackend } from "@/backend"
@@ -45,7 +45,7 @@ import { campaignSpamConfig } from "./runtime-config"
 import { campaignSpamReputation } from "./service"
 import { joinSuspicion, messageSuspicion } from "./suspicion"
 
-const FIRST_POST_PERMISSIONS = {
+const TEXT_ONLY_PERMISSIONS = {
   can_send_messages: true,
   can_send_audios: false,
   can_send_documents: false,
@@ -58,7 +58,7 @@ const FIRST_POST_PERMISSIONS = {
   can_add_web_page_previews: false,
 } satisfies ChatPermissions
 const REVIEW_PERMISSIONS = {
-  ...FIRST_POST_PERMISSIONS,
+  ...TEXT_ONLY_PERMISSIONS,
   can_send_messages: false,
 } satisfies ChatPermissions
 
@@ -68,22 +68,14 @@ function pendingStateFor(review: CampaignSpamReview | undefined): CampaignPendin
   return joinSuspicion(review.reasons) === "low" ? "supervised" : "review"
 }
 
-/** Keeps review-held accounts read-only while the others may send text. */
-function pendingPermissions(state: CampaignPendingState): ChatPermissions {
-  return state === "review" ? REVIEW_PERMISSIONS : FIRST_POST_PERMISSIONS
-}
-
-/** Aligns each Telegram hold with the lifetime of its recoverable Redis state. */
-function pendingRestrictionOptions(state: CampaignPendingState): {
-  until_date?: number
-  use_independent_chat_permissions: true
-} {
-  const retentionSeconds =
-    state === "first_post" ? campaignSpamConfig.pendingMemberSeconds : CAMPAIGN_REVIEW_RETENTION_SECONDS
-  return {
-    until_date: Math.floor(Date.now() / 1000) + retentionSeconds,
+/** Restricts an account under review. Ordinary new members keep the permissions of the group. */
+async function applyPendingHold(api: Api, chatId: number, userId: number, state: CampaignPendingState): Promise<void> {
+  if (state === "first_post") return
+  await api.restrictChatMember(chatId, userId, state === "review" ? REVIEW_PERMISSIONS : TEXT_ONLY_PERMISSIONS, {
+    // The hold lasts as long as its Redis state, so moderators can always lift it.
+    until_date: Math.floor(Date.now() / 1000) + CAMPAIGN_REVIEW_RETENTION_SECONDS,
     use_independent_chat_permissions: true,
-  }
+  })
 }
 
 type MessageContext<C extends Context> = Filter<
@@ -112,7 +104,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
   constructor() {
     super("campaign_spam")
-    logger.info("[CampaignSpam] Protection enabled: automatic enforcement and first-post join gate")
+    logger.info("[CampaignSpam] Protection enabled: automatic enforcement and first-post checks")
 
     this.composer
       .on(["message:text", "message:caption", "message:contact", "edited_message:text", "edited_message:caption"])
@@ -299,7 +291,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     }
   }
 
-  /** Falls back to the short first-post hold when no moderator review was delivered. */
+  /** Lifts the hold when no moderator review was delivered; the first message still gets the first-post check. */
   private async downgradeUndeliveredReview(
     ctx: C,
     chatId: number,
@@ -309,10 +301,10 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
   ): Promise<void> {
     try {
       await assertOwned()
-      await ctx.api.restrictChatMember(chatId, actorId, FIRST_POST_PERMISSIONS, pendingRestrictionOptions("first_post"))
+      await ctx.api.restrictChatMember(chatId, actorId, RestrictPermissions.unmute)
       await assertOwned()
       await this.reputation.markPending(chatId, actorId, "first_post")
-      ctx.point.tag(outcomeTag, "restricted_first_post_review_delivery_fallback")
+      ctx.point.tag(outcomeTag, "first_post_review_delivery_fallback")
     } catch (error) {
       await this.restorePendingAdmission(ctx, chatId, actorId, assertOwned)
       ctx.point.tag(outcomeTag, "unrestricted_review_delivery_fallback")
@@ -510,7 +502,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     }
   }
 
-  /** Restores normal permissions after an allowed first post. */
+  /** Ends the first-post check after an allowed message, lifting the text-only hold that older versions applied. */
   private async releasePendingMember(ctx: MessageContext<C>): Promise<void> {
     try {
       await this.reputation.runActorOperation(campaignActorFromUser(ctx.from), async (mutations) => {
@@ -520,10 +512,10 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         await ctx.api.restrictChatMember(ctx.chatId, ctx.from.id, RestrictPermissions.unmute)
         await mutations.assertOwned()
         await this.reputation.clearPending(ctx.chatId, ctx.from.id)
-        logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Released first-post restriction")
+        logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] First-post check passed")
       })
     } catch (error) {
-      reportDependencyError(error, "first-post restriction release")
+      reportDependencyError(error, "first-post check completion")
     }
   }
 
@@ -583,7 +575,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     }
   }
 
-  /** Records and restricts direct joins so the first-post guard cannot be bypassed by waiting. */
+  /** Records direct joins, so waiting does not bypass the first-post check, and holds suspicious profiles. */
   private async handleMemberUpdate(ctx: Filter<C, "chat_member">) {
     const { old_chat_member: oldMember, new_chat_member: newMember } = ctx.chatMember
     if (ctx.chat.type === "private" || oldMember.status !== "left" || newMember.status !== "member") return
@@ -603,18 +595,13 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
             const existingState = await this.pendingMemberState(ctx.chat.id, newMember.user.id)
             if (existingState === null) return false
             await mutations.assertOwned()
-            await ctx.api.restrictChatMember(
-              ctx.chat.id,
-              newMember.user.id,
-              pendingPermissions(existingState),
-              pendingRestrictionOptions(existingState)
-            )
+            await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, existingState)
             await mutations.assertOwned()
             return true
           }
         )
         if (replayed) {
-          ctx.point.tag("campaign_spam_member_join_outcome", "restricted_join_request_replay")
+          ctx.point.tag("campaign_spam_member_join_outcome", "join_request_replay")
           return
         }
       } catch (error) {
@@ -648,17 +635,12 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           await mutations.assertOwned()
           await this.reputation.markPending(ctx.chat.id, newMember.user.id, pendingState)
           await mutations.assertOwned()
-          await ctx.api.restrictChatMember(
-            ctx.chat.id,
-            newMember.user.id,
-            pendingPermissions(pendingState),
-            pendingRestrictionOptions(pendingState)
-          )
+          await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, pendingState)
           await mutations.assertOwned()
-          ctx.point.tag("campaign_spam_member_join_outcome", "restricted")
+          ctx.point.tag("campaign_spam_member_join_outcome", review ? "restricted" : "unrestricted")
           logger.info(
             { actorId: newMember.user.id, chatId: ctx.chat.id, pendingState },
-            "[CampaignSpam] Direct join restricted"
+            "[CampaignSpam] Direct join recorded"
           )
 
           if (review) {
@@ -692,7 +674,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         return
       }
       ctx.point.tag("campaign_spam_member_join_outcome", "dependency_fallback")
-      reportDependencyError(error, "direct-join first-post restriction")
+      reportDependencyError(error, "direct-join admission state")
       return
     }
   }
@@ -781,18 +763,10 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
           approved = true
           await mutations.assertOwned()
-          await ctx.api.restrictChatMember(
-            ctx.chat.id,
-            user.id,
-            pendingPermissions(pendingState),
-            pendingRestrictionOptions(pendingState)
-          )
+          await applyPendingHold(ctx.api, ctx.chat.id, user.id, pendingState)
           await mutations.assertOwned()
-          ctx.point.tag("campaign_spam_join_outcome", "approved_restricted")
-          logger.info(
-            { actorId: user.id, chatId: ctx.chat.id, pendingState },
-            "[CampaignSpam] Join approved and restricted"
-          )
+          ctx.point.tag("campaign_spam_join_outcome", review ? "approved_restricted" : "approved")
+          logger.info({ actorId: user.id, chatId: ctx.chat.id, pendingState }, "[CampaignSpam] Join approved")
 
           if (review) {
             await mutations.markCurrentReview(ctx.chat.id, review.reviewId)

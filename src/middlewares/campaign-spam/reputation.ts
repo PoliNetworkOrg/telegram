@@ -163,7 +163,10 @@ export type CampaignOpenReview = {
 }
 
 export type CampaignReleaseResult = "released" | "stale" | "not_released"
-/** `review` is read-only and `supervised` text-only; both last until a moderator decides. */
+/**
+ * `first_post` restricts nothing: it marks members whose first message is still to be checked. `review` is read-only
+ * and `supervised` text-only; both last until a moderator decides.
+ */
 export type CampaignPendingState = "first_post" | "review" | "supervised"
 
 export class CampaignActorOperationBusyError extends Error {
@@ -893,14 +896,14 @@ export class CampaignReputation {
     })
   }
 
-  /** Returns the active restriction state, accepting old pending markers as first-post state. */
+  /** Returns the pending state, accepting old pending markers as first-post state. */
   async pendingState(chatId: number, actorId: number): Promise<CampaignPendingState | null> {
     const state = await this.client.get(this.pendingKey(chatId, actorId))
     if (state === null) return null
     return state === "review" || state === "supervised" ? state : "first_post"
   }
 
-  /** Clears the first-post marker after release or a failed restriction. */
+  /** Clears the pending state after release or a failed admission. */
   async clearPending(chatId: number, actorId: number): Promise<void> {
     await this.client.del(this.pendingKey(chatId, actorId))
   }
