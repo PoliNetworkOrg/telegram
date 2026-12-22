@@ -124,6 +124,10 @@ A button pressed in the dashboard arrives on the WebSocket as `pressModerationBu
 callback, as the moderator's Telegram account and in the same per-user queue as presses in Telegram: permissions,
 replies on the card and audit records are the same. Cards posted before this module existed work only in Telegram.
 
+Going back to a version without this module leaves the cards working in Telegram, but the dashboard does not learn what
+is decided meanwhile: after upgrading again those cards can look open there until they expire. Pressing their buttons is
+safe, because an action already taken is not repeated.
+
 To add a button to one of these menus, give it an `id`, return an `outcome` when it takes effect, and add both to the
 backend's `src/moderation/contract.ts` first.
 

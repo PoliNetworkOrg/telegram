@@ -27,6 +27,9 @@ type Card = { messageId: number; text?: string; entities?: MessageEntity[] }
 type ItemRecord = { item: ModerationItem; card: Card }
 /** As kept in Redis: sealed, because it holds names and messages. */
 type StoredRecord = { keepUntil: number; sealed: string }
+type Who = Parameters<typeof applyChange>[2]
+/** A change not recorded yet; `misses` counts the times its item was not there. */
+type WaitingChange = { change: ItemChange; who: Who; at: Date; misses: number }
 
 const SEAL_PURPOSE = "moderation-item"
 const PENDING_KEY = "moderation-item-sync:pending"
@@ -34,6 +37,9 @@ const PENDING_KEY = "moderation-item-sync:pending"
 const ENDED_TTL_MS = 7 * 24 * 60 * 60 * 1000
 /** A record missing right after a Redis outage may still be on its way there from memory. */
 const MISSING_RECORD_ATTEMPTS = 3
+const RETRY_INTERVAL_MS = 5_000
+/** About a minute: a button can be pressed before its card is recorded, but a card older than this module never is. */
+const MISSING_ITEM_ATTEMPTS = 12
 
 class MissingRecordError extends Error {}
 
@@ -67,6 +73,9 @@ export class ModerationItems extends Module<ModuleShared, { tgLogger: TgLogger; 
   })
   /** One change at a time on each item. */
   private changes = new KeyedQueue()
+  /** What the buttons changed and is still to record, by item: the action has run, so it must not be lost. */
+  private waiting = new Map<string, WaitingChange[]>()
+  private retryTimer: ReturnType<typeof setInterval> | null = null
   private sync = new SyncQueue({
     send: (id) => this.send(id),
     givesUp,
@@ -82,13 +91,15 @@ export class ModerationItems extends Module<ModuleShared, { tgLogger: TgLogger; 
   async open(item: NewItem, card: Card): Promise<void> {
     try {
       const cardUrl = `https://t.me/c/${stripChatId(this.getModule("tgLogger").groupId)}/${card.messageId}`
-      await this.save({ item: { ...item, version: 1, cardUrl, done: [], resolution: null }, card })
+      const opened: ItemRecord = { item: { ...item, version: 1, cardUrl, done: [], resolution: null }, card }
+      // The card is already in the group: someone may have pressed a button before this.
+      await this.changes.run(item.id, () => this.applyWaiting(item.id, opened, true))
     } catch (error) {
       logger.error({ err: error, kind: item.kind }, "[ModerationItems] Cannot record a card for the dashboard")
     }
   }
 
-  /** Records what a button changed; `ctx` says who pressed it, and from where. */
+  /** Records what a button changed; `ctx` says who pressed it, and from where. Never throws: it retries on its own. */
   async settle(id: string, change: ItemChange, ctx: { from: User }): Promise<void> {
     await this.change(id, change, { by: ctx.from, via: dashboardPresses.has(ctx) ? "dashboard" : "telegram" })
   }
@@ -113,7 +124,7 @@ export class ModerationItems extends Module<ModuleShared, { tgLogger: TgLogger; 
       const answer = {
         status: outcome.status === "done" && !outcome.changed ? "refused" : outcome.status,
         message: outcome.status === "done" ? plainFeedback(outcome.feedback) : null,
-        item: (await this.read(itemId))?.item ?? null,
+        item: await this.itemAfterPress(itemId),
       } satisfies PressAnswer
       logger.info(
         { itemId, kind, action, moderatorId: from.id, status: answer.status },
@@ -131,22 +142,67 @@ export class ModerationItems extends Module<ModuleShared, { tgLogger: TgLogger; 
 
   override start() {
     this.sync.start()
+    this.retryTimer ??= setInterval(() => {
+      for (const id of this.waiting.keys()) void this.changes.run(id, () => this.recordWaiting(id))
+    }, RETRY_INTERVAL_MS)
   }
 
   override async stop() {
+    if (this.retryTimer) clearInterval(this.retryTimer)
+    this.retryTimer = null
     await this.sync.stop()
   }
 
-  private async change(id: string, change: ItemChange, who: Parameters<typeof applyChange>[2]): Promise<void> {
-    await this.changes.run(id, async () => {
+  /** The button has run, whatever happens here: without the item, the backend learns the outcome from its own update. */
+  private async itemAfterPress(id: string): Promise<ModerationItem | null> {
+    try {
+      return (await this.read(id))?.item ?? null
+    } catch (error) {
+      logger.warn({ err: error, id }, "[ModerationItems] Cannot read an item after a press")
+      return null
+    }
+  }
+
+  private async change(id: string, change: ItemChange, who: Who): Promise<void> {
+    const waiting = this.waiting.get(id) ?? []
+    this.waiting.set(id, [...waiting, { change, who, at: new Date(), misses: 0 }])
+    await this.changes.run(id, () => this.recordWaiting(id))
+  }
+
+  /** Records the changes waiting for an item, or leaves them for the next attempt. Runs in the item's queue. */
+  private async recordWaiting(id: string): Promise<void> {
+    if (!this.waiting.has(id)) return
+    try {
       const record = await this.read(id)
-      const item = record && applyChange(record.item, change, who)
-      if (item) await this.save({ ...record, item })
-    })
+      if (record) await this.applyWaiting(id, record)
+      else if (this.records.ready())
+        this.keepWaiting(id, (entry) => {
+          entry.misses += 1
+          return entry.misses < MISSING_ITEM_ATTEMPTS
+        })
+    } catch (error) {
+      logger.error({ err: error, id }, "[ModerationItems] Cannot record what a button changed, retrying")
+    }
+  }
+
+  private async applyWaiting(id: string, record: ItemRecord, isNew = false): Promise<void> {
+    const applied = new Set(this.waiting.get(id))
+    let { item } = record
+    for (const { change, who, at } of applied) item = applyChange(item, change, who, at) ?? item
+    if (isNew || item !== record.item) await this.save({ ...record, item })
+    this.keepWaiting(id, (entry) => !applied.has(entry))
+  }
+
+  private keepWaiting(id: string, keep: (entry: WaitingChange) => boolean): void {
+    const kept = (this.waiting.get(id) ?? []).filter(keep)
+    if (kept.length > 0) this.waiting.set(id, kept)
+    else this.waiting.delete(id)
   }
 
   private async save(record: ItemRecord): Promise<void> {
     const { item } = record
+    // Before the record too: a bot that stops between the two must still send it at its next start.
+    this.sync.remember(item.id)
     await this.records.write(item.id, {
       keepUntil: item.resolution ? Date.now() + ENDED_TTL_MS : item.expiresAt.getTime(),
       sealed: seal(SEAL_PURPOSE, SuperJSON.stringify(record)),

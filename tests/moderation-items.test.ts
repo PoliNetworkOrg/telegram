@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   entries: new Map<string, unknown>(),
   pending: new Set<string>(),
   redisReady: true,
+  /** How many of the next reads, writes and saves of a pending id fail. */
+  failing: { read: 0, write: 0, sAdd: 0 },
   sync: vi.fn(),
   ban: vi.fn(),
   authorizeAction: vi.fn(),
@@ -20,7 +22,10 @@ vi.mock("@/logger", () => ({ logger: { debug: vi.fn(), info: vi.fn(), warn: vi.f
 vi.mock("@/redis", () => ({
   redis: {
     sMembers: async () => [...mocks.pending],
-    sAdd: async (_key: string, id: string) => mocks.pending.add(id),
+    sAdd: async (_key: string, id: string) => {
+      if (mocks.failing.sAdd-- > 0) throw new Error("redis error")
+      return mocks.pending.add(id)
+    },
     sRem: async (_key: string, id: string) => mocks.pending.delete(id),
   },
 }))
@@ -45,8 +50,17 @@ vi.mock("@/lib/redis-fallback-adapter", () => ({
       this.prefix = options.prefix
     }
     ready = () => mocks.redisReady
-    read = async (key: string) => (mocks.redisReady ? mocks.entries.get(`${this.prefix}:${key}`) : undefined)
-    write = async (key: string, value: unknown) => void mocks.entries.set(`${this.prefix}:${key}`, value)
+    private fail(operation: "read" | "write") {
+      if (this.prefix === "moderation-item" && mocks.failing[operation]-- > 0) throw new Error("redis error")
+    }
+    read = async (key: string) => {
+      this.fail("read")
+      return mocks.redisReady ? mocks.entries.get(`${this.prefix}:${key}`) : undefined
+    }
+    write = async (key: string, value: unknown) => {
+      this.fail("write")
+      mocks.entries.set(`${this.prefix}:${key}`, value)
+    }
     delete = async (key: string) => void mocks.entries.delete(`${this.prefix}:${key}`)
   },
 }))
@@ -57,6 +71,7 @@ import { ModuleCoordinator } from "@/lib/modules"
 import { ModerationItems } from "@/modules/moderation-items"
 import type { ModerationItem } from "@/modules/moderation-items/contract"
 import { applyChange, cut, grantedMessageItem, plainFeedback, reportItem } from "@/modules/moderation-items/item"
+import { SyncQueue } from "@/modules/moderation-items/sync-queue"
 import { reportMenu } from "@/modules/tg-logger/report"
 import type { ModuleShared } from "@/utils/types"
 
@@ -105,6 +120,7 @@ async function openReport() {
   await vi.waitFor(() => expect(mocks.pending.size).toBe(0))
   return id
 }
+const telegramPress = { from: { id: 77, is_bot: false, first_name: "Ada" } } as CallbackCtx<Context>
 const lastSync = () => mocks.sync.mock.calls.at(-1)?.[0] as ModerationItem
 
 beforeEach(async () => {
@@ -112,6 +128,7 @@ beforeEach(async () => {
   mocks.entries.clear()
   mocks.pending.clear()
   mocks.redisReady = true
+  mocks.failing = { read: 0, write: 0, sAdd: 0 }
   mocks.sync.mockReset().mockResolvedValue({ stored: true })
   mocks.ban.mockReset().mockResolvedValue(ok({ messagesDeleted: true }))
   mocks.authorizeAction.mockReset().mockResolvedValue({ allowed: true, basis: "idp_permission" })
@@ -210,9 +227,51 @@ describe("moderation items", () => {
   })
 
   it("ignores the buttons of a card posted before items existed", async () => {
-    const ctx = { from: { id: 77, is_bot: false, first_name: "Ada" } } as CallbackCtx<Context>
-    await items.settle("older-card", { outcome: "banned" }, ctx)
+    await items.settle("older-card", { outcome: "banned" }, telegramPress)
     expect(mocks.sync).not.toHaveBeenCalled()
+  })
+
+  it("keeps a decision taken before the card was recorded", async () => {
+    const id = newKeyboardId()
+    await reportMenu(report, id)
+    await items.settle(id, { outcome: "ignored" }, telegramPress)
+    expect(mocks.sync).not.toHaveBeenCalled()
+    await items.open(reportItem(id, report), { messageId: CARD_ID })
+    await vi.waitFor(() => expect(mocks.pending.size).toBe(0))
+    expect(mocks.sync).toHaveBeenCalledOnce()
+    expect(lastSync()).toMatchObject({ resolution: { outcome: "ignored", via: "telegram", by: { id: 77 } } })
+  })
+
+  it.each(["read", "write"] as const)("records a decision later when the %s fails", async (operation) => {
+    await items.stop()
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    try {
+      items = await start()
+      const id = await openReport()
+      mocks.failing[operation] = 1
+      await items.settle(id, { outcome: "banned" }, telegramPress)
+      expect(lastSync().resolution).toBeNull()
+      vi.advanceTimersByTime(5_000)
+      await vi.waitFor(() => expect(lastSync()).toMatchObject({ version: 2, resolution: { outcome: "banned" } }))
+    } finally {
+      await items.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it("does not call an action refused when only reading the item back fails", async () => {
+    const id = await openReport()
+    mocks.ban.mockImplementationOnce(async () => {
+      // the next read records the outcome, the one after it is the answer's
+      const settle = items.settle.bind(items)
+      vi.spyOn(items, "settle").mockImplementationOnce(async (...args) => {
+        await settle(...args)
+        mocks.failing.read = 1
+      })
+      return ok({ messagesDeleted: true })
+    })
+    expect(await items.press({ itemId: id, action: "ban", actor })).toMatchObject({ status: "done", item: null })
+    await vi.waitFor(() => expect(lastSync().resolution?.outcome).toBe("banned"))
   })
 
   it("forgets a record it can no longer open, so the card ends in the dashboard", async () => {
@@ -256,6 +315,32 @@ describe("moderation items", () => {
     items = await start()
     await vi.waitFor(() => expect(mocks.pending.size).toBe(0))
     expect(lastSync()).toMatchObject({ id, version: 1 })
+  })
+})
+
+describe("sync queue", () => {
+  it("saves again a pending id that could not be saved", async () => {
+    let now = 0
+    const saved = new Set<string>()
+    const add = vi.fn(async (id: string) => saved.add(id)).mockRejectedValueOnce(new Error("redis error"))
+    const send = vi.fn(async () => {}).mockRejectedValue(new Error("backend down"))
+    const queue = new SyncQueue({
+      send,
+      givesUp: () => false,
+      saved: { load: async () => [], add, remove: async (id) => saved.delete(id) },
+      logger: { warn: vi.fn(), error: vi.fn() },
+      now: () => now,
+    })
+    queue.add("item")
+    await queue.flush()
+    now += 1_000
+    await queue.flush()
+    expect([...saved]).toEqual(["item"])
+
+    send.mockResolvedValue(undefined)
+    now += 10_000
+    await queue.flush()
+    expect(saved.size).toBe(0)
   })
 })
 

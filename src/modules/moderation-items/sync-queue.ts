@@ -29,6 +29,8 @@ type Pending = { attempts: number; dueAt: number }
 export class SyncQueue {
   private readonly now: () => number
   private readonly pending = new Map<string, Pending>()
+  /** The pending ids that could not be saved, to save again with the next attempt to send them. */
+  private readonly unsaved = new Set<string>()
   private loaded = false
   private stopped = false
   private flushing: Promise<void> | null = null
@@ -40,10 +42,19 @@ export class SyncQueue {
 
   add(id: string): void {
     this.pending.set(id, { attempts: 0, dueAt: this.now() })
-    this.options.saved.add(id).catch((error: unknown) => {
-      this.options.logger.warn({ err: error, id }, "[ModerationItems] Cannot save a pending update")
-    })
+    this.remember(id)
     void this.flush()
+  }
+
+  /** Saves the id for the next start of the bot, without sending the item yet. */
+  remember(id: string): void {
+    this.options.saved.add(id).then(
+      () => this.unsaved.delete(id),
+      (error: unknown) => {
+        if (this.pending.has(id)) this.unsaved.add(id)
+        this.options.logger.warn({ err: error, id }, "[ModerationItems] Cannot save a pending update")
+      }
+    )
   }
 
   /** Sends what is due; concurrent calls share one run, which also picks up what is added meanwhile. */
@@ -83,6 +94,7 @@ export class SyncQueue {
         this.options.logger.warn({ err: error, id, attempts }, "[ModerationItems] Cannot send an update, retrying")
         const dueAt = this.now() + Math.min(BASE_BACKOFF_MS * 2 ** (attempts - 1), MAX_BACKOFF_MS)
         if (this.pending.get(id) === entry) this.pending.set(id, { attempts, dueAt })
+        if (this.unsaved.has(id)) this.remember(id)
         return
       }
       this.options.logger.error({ err: error, id, attempts }, "[ModerationItems] Gave up sending an update")
@@ -90,6 +102,7 @@ export class SyncQueue {
     // Added again while it was being sent: the state that was sent may be the older one.
     if (this.pending.get(id) !== entry) return
     this.pending.delete(id)
+    this.unsaved.delete(id)
     await this.options.saved.remove(id).catch((error: unknown) => {
       this.options.logger.warn({ err: error, id }, "[ModerationItems] Cannot forget a sent update")
     })
