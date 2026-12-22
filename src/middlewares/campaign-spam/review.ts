@@ -79,6 +79,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
     [
       {
         text: "🚨 Confirm BanAll",
+        action: "ban_all",
         cb: async ({ data: payload, ctx }) => {
           const access = await authorizeAndOpenReview(ctx, payload, "confirm")
           if (!("review" in access)) return access
@@ -219,6 +220,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
       },
       {
         text: "✅ Release",
+        action: "release_member",
         cb: async ({ data: payload, ctx }) => {
           const access = await authorizeAndOpenReview(ctx, payload, "release")
           if (!("review" in access)) return access

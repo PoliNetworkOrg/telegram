@@ -103,6 +103,7 @@ export const grantMessageMenu = MenuGenerator.getInstance<Context>().create<Gran
   [
     {
       text: "🗑",
+      action: "delete_message",
       cb: async ({ ctx, data }) => {
         if (data.deleted) return { feedback: "☑️ Message already deleted" }
         const { error } = await handleDelete(ctx, data)
@@ -115,6 +116,7 @@ export const grantMessageMenu = MenuGenerator.getInstance<Context>().create<Gran
     },
     {
       text: "🛑",
+      action: "interrupt_grant",
       cb: async ({ ctx, data }) => {
         if (data.interrupted) return { feedback: "☑️ Grant already interrupted" }
         const { error } = await handleInterrupt(ctx, data.target)
@@ -138,12 +140,14 @@ export const grantCreatedMenu = MenuGenerator.getInstance<Context>().create<User
   [
     {
       text: "🛑 Interrupt",
+      action: "interrupt_grant",
       cb: async ({ ctx, data }) => {
         const { error } = await handleInterrupt(ctx, data)
         logger.info({ error }, "handleInterrupt error output in created menu")
-        if (!error || error === "NOT_FOUND")
-          await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
+        const interrupted = !error || error === "NOT_FOUND"
+        if (interrupted) await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
         return {
+          deleteData: interrupted,
           feedback: getFeedback(error) ?? "✅ Grant Interrupted",
         }
       },

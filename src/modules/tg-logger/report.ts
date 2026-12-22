@@ -3,6 +3,7 @@ import type { Message, User } from "grammy/types"
 import { authorizeAction, type Decision, PERMISSION, type Permission } from "@/access"
 import { backendFor } from "@/backend"
 import { type CallbackCtx, MenuGenerator } from "@/lib/menu"
+import { logger } from "@/logger"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
 import { modules } from ".."
 import { Moderation, moderatorFor } from "../moderation"
@@ -33,6 +34,7 @@ export const getReportText = (report: Report, invite_link: string | undefined) =
 /**
  * Edit an existing report message to mark it as resolved.
  * Updates the original message and appends resolution details and removes the menu.
+ * Never throws: the action has already run, so a message that cannot be edited must not make it look failed.
  *
  * @typeParam C - The bot context type (extends grammy Context).
  *
@@ -43,26 +45,30 @@ export const getReportText = (report: Report, invite_link: string | undefined) =
  * @returns A promise that resolves when the message has been edited.
  */
 async function editReportMessage<C extends Context>(report: Report, ctx: CallbackCtx<C>, actionText: string) {
-  const { invite_link } = await ctx.api.getChat(report.message.chat.id)
-  const reportText = getReportText(report, invite_link)
+  try {
+    const { invite_link } = await ctx.api.getChat(report.message.chat.id)
+    const reportText = getReportText(report, invite_link)
+    await ctx.editMessageText(
+      fmt(
+        ({ b, n, skip }) => [
+          skip`${reportText}`,
+          n`--------------------------------`,
+          n`✅ Resolved by ${fmtUser(ctx.from)}`,
+          n`${b`Action:`} ${actionText}`,
+          n`${b`Date:`} ${fmtDate(new Date())}`,
+        ],
+        { sep: "\n" }
+      ),
 
-  if (!ctx.msg) return
-  await ctx.editMessageText(
-    fmt(
-      ({ b, n, skip }) => [
-        skip`${reportText}`,
-        n`--------------------------------`,
-        n`✅ Resolved by ${fmtUser(ctx.from)}`,
-        n`${b`Action:`} ${actionText}`,
-        n`${b`Date:`} ${fmtDate(new Date())}`,
-      ],
-      { sep: "\n" }
-    ),
-
-    { reply_markup: undefined, link_preview_options: { is_disabled: true } }
-  )
+      { reply_markup: undefined, link_preview_options: { is_disabled: true } }
+    )
+  } catch (error) {
+    logger.warn({ err: error }, "[REPORT] Cannot record the resolution on the report message")
+    await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
+  }
 }
 
+const RESOLVED = { deleteData: true }
 const NOT_ALLOWED = { feedback: "❌ You don't have enough permissions" }
 
 /** RFC v3 §10.2: each report-menu action needs its own permission. */
@@ -83,99 +89,108 @@ function authorizeReportAction(ctx: CallbackCtx<Context>, button: string, permis
  *
  * @param report - {@link Report}
  */
-export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>("report-command", [
+export const reportMenu = MenuGenerator.getInstance<Context>().create<Report>(
+  "report-command",
   [
-    {
-      text: "✅ Ignore",
-      cb: async ({ data, ctx }) => {
-        await editReportMessage(data, ctx, "✅ Ignore")
-        return null
+    [
+      {
+        text: "✅ Ignore",
+        action: "ignore_report",
+        cb: async ({ data, ctx }) => {
+          await editReportMessage(data, ctx, "✅ Ignore")
+          return RESOLVED
+        },
       },
-    },
-    {
-      text: "🗑 Del",
-      cb: async ({ data, ctx }) => {
-        if (!(await authorizeReportAction(ctx, "del", PERMISSION.messagesDelete)).allowed) return NOT_ALLOWED
-        const res = await Moderation.deleteMessages([data.message], ctx.from, "[REPORT] resolved with delete")
-        if (res.isErr())
-          return {
-            feedback: {
-              DELETE_ERROR: "❌ There was an error deleting the message(s)",
-              NOT_FOUND: "☑️ Message(s) already deleted or unreachable",
-              TOO_OLD: "⏳ Message older than 48h, bots cannot delete it: delete it manually",
-            }[res.error],
-          }
+      {
+        text: "🗑 Del",
+        action: "delete_message",
+        cb: async ({ data, ctx }) => {
+          if (!(await authorizeReportAction(ctx, "del", PERMISSION.messagesDelete)).allowed) return NOT_ALLOWED
+          const res = await Moderation.deleteMessages([data.message], ctx.from, "[REPORT] resolved with delete")
+          if (res.isErr())
+            return {
+              feedback: {
+                DELETE_ERROR: "❌ There was an error deleting the message(s)",
+                NOT_FOUND: "☑️ Message(s) already deleted or unreachable",
+                TOO_OLD: "⏳ Message older than 48h, bots cannot delete it: delete it manually",
+              }[res.error],
+            }
 
-        await editReportMessage(data, ctx, "🗑 Delete")
-        return null
+          await editReportMessage(data, ctx, "🗑 Delete")
+          return RESOLVED
+        },
       },
-    },
-  ],
-  [
-    {
-      text: "👢 Kick",
-      cb: async ({ data, ctx }) => {
-        const authorization = await authorizeReportAction(ctx, "kick", PERMISSION.moderate)
-        if (!authorization.allowed) return NOT_ALLOWED
-        const res = await Moderation.kick(
-          data.message.from,
-          data.message.chat,
-          moderatorFor(ctx.from, authorization),
-          [data.message],
-          "[REPORT] resolved with kick"
-        )
-        if (res.isErr())
-          return {
-            feedback: `❌ ${res.error.strError}`,
-          }
+    ],
+    [
+      {
+        text: "👢 Kick",
+        action: "kick",
+        cb: async ({ data, ctx }) => {
+          const authorization = await authorizeReportAction(ctx, "kick", PERMISSION.moderate)
+          if (!authorization.allowed) return NOT_ALLOWED
+          const res = await Moderation.kick(
+            data.message.from,
+            data.message.chat,
+            moderatorFor(ctx.from, authorization),
+            [data.message],
+            "[REPORT] resolved with kick"
+          )
+          if (res.isErr())
+            return {
+              feedback: `❌ ${res.error.strError}`,
+            }
 
-        await editReportMessage(data, ctx, "👢 Kick")
-        return null
+          await editReportMessage(data, ctx, "👢 Kick")
+          return RESOLVED
+        },
       },
-    },
-    {
-      text: "🚫 Ban",
-      cb: async ({ data, ctx }) => {
-        const authorization = await authorizeReportAction(ctx, "ban", PERMISSION.moderate)
-        if (!authorization.allowed) return NOT_ALLOWED
-        const res = await Moderation.ban(
-          data.message.from,
-          data.message.chat,
-          moderatorFor(ctx.from, authorization),
-          null,
-          [data.message],
-          "[REPORT] resolved with ban"
-        )
-        if (res.isErr())
-          return {
-            feedback: `❌ ${res.error.strError}`,
-          }
+      {
+        text: "🚫 Ban",
+        action: "ban",
+        cb: async ({ data, ctx }) => {
+          const authorization = await authorizeReportAction(ctx, "ban", PERMISSION.moderate)
+          if (!authorization.allowed) return NOT_ALLOWED
+          const res = await Moderation.ban(
+            data.message.from,
+            data.message.chat,
+            moderatorFor(ctx.from, authorization),
+            null,
+            [data.message],
+            "[REPORT] resolved with ban"
+          )
+          if (res.isErr())
+            return {
+              feedback: `❌ ${res.error.strError}`,
+            }
 
-        await editReportMessage(data, ctx, "🚫 Ban")
-        return null
+          await editReportMessage(data, ctx, "🚫 Ban")
+          return RESOLVED
+        },
       },
-    },
-  ],
-  [
-    {
-      text: "🚨 Start BAN ALL 🚨",
-      cb: async ({ data, ctx }) => {
-        const authorization = await authorizeReportAction(ctx, "ban_all", PERMISSION.moderateGlobal)
-        if (!authorization.allowed) return NOT_ALLOWED
-        await ctx.api.deleteMessage(data.message.chat.id, data.message.message_id).catch(() => {})
-        const result = await modules
-          .get("tgLogger")
-          .banAll(
+    ],
+    [
+      {
+        text: "🚨 Start BAN ALL 🚨",
+        action: "ban_all",
+        cb: async ({ data, ctx }) => {
+          const authorization = await authorizeReportAction(ctx, "ban_all", PERMISSION.moderateGlobal)
+          if (!authorization.allowed) return NOT_ALLOWED
+          await ctx.api.deleteMessage(data.message.chat.id, data.message.message_id).catch(() => {})
+          const result = await modules.get("tgLogger").banAll(
             data.message.from,
             moderatorFor(ctx.from, authorization),
             "BAN",
             "report_menu",
-            `Started after report by ${data.reporter.username ?? data.reporter.id}`
+            `Started after report by ${data.reporter.username ?? data.reporter.id}`,
+            // the same report can never start two network bans, not even across restarts
+            `report-${ctx.callbackQuery.message?.message_id ?? ctx.callbackQuery.id}`
           )
-        if (!result.started) return { feedback: `❌ ${result.message}` }
-        await editReportMessage(data, ctx, "🚨 Start BAN ALL")
-        return null
+          if (!result.started) return { feedback: `❌ ${result.message}` }
+          await editReportMessage(data, ctx, "🚨 Start BAN ALL")
+          return RESOLVED
+        },
       },
-    },
+    ],
   ],
-])
+  () => ({ feedback: "☑️ This report was already handled, or is too old" })
+)
