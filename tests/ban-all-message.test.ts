@@ -14,9 +14,7 @@ describe("BanAll message", () => {
   it.each(["BAN", "UNBAN"] as const)("shows a %s without progress as queued", (type) => {
     const message = text({ jobCount: 0, successCount: 0, failedCount: 0 }, type)
 
-    expect(message).toContain("*⏳ In queue*")
-    expect(message).not.toContain("Fetching groups")
-    expect(message).not.toContain("▱")
+    expect(message).toMatch(/\n\n\*⏳ In queue\*$/)
   })
 
   it("shows the remaining groups while in progress", () => {
@@ -27,11 +25,9 @@ describe("BanAll message", () => {
     expect(message).toMatch(/🟢 345 +🔴 3 +⏸️ 331/)
   })
 
-  it("counts failed groups as processed when completed", () => {
+  it("shows only the outcome when completed, counting failed groups as processed", () => {
     const message = text({ jobCount: 679, successCount: 671, failedCount: 8 })
 
-    expect(message).toContain("*✅ Completed*")
-    expect(message).toContain("100\\.0%")
-    expect(message).toMatch(/🟢 671 +🔴 8$/)
+    expect(message).toMatch(/\n\n\*✅ Completed\*\n🟢 671 +🔴 8$/)
   })
 })

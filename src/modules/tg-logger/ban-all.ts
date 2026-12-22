@@ -41,23 +41,23 @@ export type BanAll = {
 
 export const getProgressText = (state: BanAll["state"]): string => {
   // Progress is first reported when a group is processed, so until then the operation is waiting in the queue
-  if (state.jobCount === 0)
-    return fmt(({ b, i }) => [b`⏳ In queue`, i`Starts automatically when its turn comes`], { sep: "\n" })
+  if (state.jobCount === 0) return fmt(({ b }) => b`⏳ In queue`)
 
   const processed = state.successCount + state.failedCount
   const remaining = state.jobCount - processed
+  const counters = `🟢 ${state.successCount}${spaces(10)}🔴 ${state.failedCount}`
+
+  if (remaining === 0) return fmt(({ n, b }) => [b`✅ Completed`, n`${counters}`], { sep: "\n" })
+
   const progress = processed / state.jobCount
   const percent = (progress * 100).toFixed(1)
   const barLength = 18
 
-  const counters = [`🟢 ${state.successCount}`, `🔴 ${state.failedCount}`]
-  if (remaining > 0) counters.push(`⏸️ ${remaining}`)
-
   return fmt(
     ({ n, b, i }) => [
-      n`${remaining > 0 ? b`⚙️ In progress` : b`✅ Completed`} ${i`(${state.jobCount} groups)`}`,
+      n`${b`⚙️ In progress`} ${i`(${state.jobCount} groups)`}`,
       n`${unicodeProgressBar(progress, barLength)} ${percent}%`,
-      n`${counters.join(spaces(10))}`,
+      n`${counters}${spaces(10)}⏸️ ${remaining}`,
     ],
     { sep: "\n" }
   )
