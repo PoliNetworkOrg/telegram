@@ -91,7 +91,8 @@ export class TgLogger extends Module<ModuleShared> {
       })
   }
 
-  private async forward(topicId: number, chatId: number, messageIds: number[]): Promise<number[]> {
+  /** @returns the forwarded copies, or `null` if the messages exist but Telegram does not allow forwarding them. */
+  private async forward(topicId: number, chatId: number, messageIds: number[]): Promise<number[] | null> {
     if (messageIds.length === 0) return []
 
     try {
@@ -109,6 +110,10 @@ export class TgLogger extends Module<ModuleShared> {
           logger.warn({ e }, "[TgLogger:forward] Message(s) to forward not found")
         } else if (e.description.includes("MESSAGE_ID_INVALID")) {
           logger.warn({ e, chatId, messageIds }, "[TgLogger:forward] Message ID(s) is not valid for telegram API")
+        } else if (e.description.includes("messages can't be forwarded")) {
+          // service messages and protected content, nothing went wrong
+          logger.warn({ e, chatId, messageIds }, "[TgLogger:forward] Telegram does not allow forwarding the message(s)")
+          return null
         } else {
           await this.exception({ type: "BOT_ERROR", error: e }, "TgLogger.forward")
           logger.error({ e }, "[TgLogger:forward] There was an error while trying to forward a message")
@@ -148,8 +153,8 @@ export class TgLogger extends Module<ModuleShared> {
    * Call this before deleting the message: Telegram cannot forward it afterwards.
    */
   public async preserveEvidence(message: Message): Promise<number | null> {
-    const [evidenceId] = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
-    return evidenceId ?? null
+    const evidenceIds = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
+    return evidenceIds?.[0] ?? null
   }
 
   /** Removes preserved evidence that no moderation item refers to. */
@@ -217,21 +222,32 @@ export class TgLogger extends Module<ModuleShared> {
     if (!sent) return isAutomatic ? unloggedResult : null
 
     const forwardedIds: number[] = []
+    let unforwardableCount = 0
     for (const [chatId, mIds] of groupMessagesByChat(messages)) {
       if (mIds.length === 0) continue
-      forwardedIds.push(...(await this.forward(this.topics.deletedMessages, chatId, mIds)))
+      const ids = await this.forward(this.topics.deletedMessages, chatId, mIds)
+      if (ids) forwardedIds.push(...ids)
+      else unforwardableCount += mIds.length
     }
 
-    logger.debug({ forwardedIds }, "preDel")
+    logger.debug({ forwardedIds, unforwardableCount }, "preDel")
 
-    if (forwardedIds.length === 0) {
+    const logMessageIds = [sent.message_id, ...forwardedIds]
+    if (unforwardableCount > 0) {
+      // they can still be deleted, so say why the log has no copy of them
+      const note = await this.log(
+        this.topics.deletedMessages,
+        fmt(({ i }) => i`${unforwardableCount} message(s) without a copy: Telegram does not allow forwarding them`)
+      )
+      if (note) logMessageIds.push(note.message_id)
+    } else if (forwardedIds.length === 0) {
       void this.shared.api.deleteMessage(this.groupId, sent.message_id).catch(() => {})
       return isAutomatic ? unloggedResult : null
     }
 
     return {
-      logMessageIds: [sent.message_id, ...forwardedIds],
-      count: forwardedIds.length,
+      logMessageIds,
+      count: forwardedIds.length + unforwardableCount,
       link: `https://t.me/c/${stripChatId(this.groupId)}/${this.topics.deletedMessages}/${sent.message_id}`,
     }
   }
