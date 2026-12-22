@@ -4,7 +4,7 @@ import { Module } from "@/lib/modules"
 import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
 import { redis } from "@/redis"
-import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate } from "@/utils/bot-resilience"
+import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate, networkErrorCode } from "@/utils/bot-resilience"
 import { groupMessagesByChat, stripChatId } from "@/utils/chat"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
 import type { ModuleShared } from "@/utils/types"
@@ -604,6 +604,7 @@ export class TgLogger extends Module<ModuleShared> {
             b`🚨 grammY HTTP Error`,
             n`${props.error.name}`,
             i`${props.error.message}`,
+            n`${b`Cause:`} ${networkErrorCode(props.error) ?? "unknown"}`,
             b`Stack:`,
             codeblock`${JSON.stringify(props.error.stack ?? "stack trace not available", null, 2)}`,
             skip`${contextFmt}`,

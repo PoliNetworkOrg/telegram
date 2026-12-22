@@ -1,5 +1,7 @@
 import type { AutoRetryOptions } from "@grammyjs/auto-retry"
-import type { Context } from "grammy"
+import { type Context, HttpError, type Transformer } from "grammy"
+import { logger } from "@/logger"
+import { wait } from "./wait"
 
 export const AUTOMATIC_LOG_INTERVAL_MS = 15_000
 
@@ -12,6 +14,44 @@ export const TELEGRAM_API_RETRY_OPTIONS = {
   rethrowHttpErrors: true,
   rethrowInternalServerErrors: true,
 } satisfies AutoRetryOptions
+
+const READ_RETRY_DELAY_MS = 500
+// A slower failure is a hung request, not a dropped connection: retrying it would only hold the chat's queue longer.
+const READ_RETRY_MAX_ELAPSED_MS = 5_000
+
+/**
+ * The code of the network failure behind an HttpError (e.g. `ECONNRESET`).
+ * Report this rather than the underlying message, which is not meant to be shared.
+ */
+export function networkErrorCode(error: HttpError): string | undefined {
+  const cause = error.error
+  if (typeof cause !== "object" || cause === null) return undefined
+  if ("code" in cause && typeof cause.code === "string") return cause.code
+  if ("type" in cause && typeof cause.type === "string") return cause.type
+  return undefined
+}
+
+/**
+ * Retries once the reads (`getChatMember`, `getChat`, ...) that fail on the network. autoRetry cannot do it, as
+ * its HttpError retries are unbounded. Writes are not repeated: Telegram may have applied them before the failure.
+ * `getUpdates` is excluded too, the runner has its own retries.
+ */
+export function retryReadsOnNetworkError(delayMs = READ_RETRY_DELAY_MS): Transformer {
+  return async (prev, method, payload, signal) => {
+    const startedAt = Date.now()
+    try {
+      return await prev(method, payload, signal)
+    } catch (error) {
+      const isRead = method.startsWith("get") && method !== "getUpdates"
+      const failedFast = Date.now() - startedAt <= READ_RETRY_MAX_ELAPSED_MS
+      if (!(error instanceof HttpError) || !isRead || !failedFast || signal?.aborted) throw error
+
+      logger.warn({ method, code: networkErrorCode(error) }, "[TG API] read failed on the network, retrying once")
+      await wait(delayMs)
+      return await prev(method, payload, signal)
+    }
+  }
+}
 
 /** A non-blocking fixed-interval gate for best-effort operations. */
 export class IntervalGate {
