@@ -28,6 +28,6 @@ describe("BanAll message", () => {
   it("shows only the outcome when completed, counting failed groups as processed", () => {
     const message = text({ jobCount: 679, successCount: 671, failedCount: 8 })
 
-    expect(message).toMatch(/\n\n\*✅ Completed\*\n🟢 671 +🔴 8$/)
+    expect(message).toMatch(/\n\n\*✅ Completed\* +🟢 671 +🔴 8$/)
   })
 })
