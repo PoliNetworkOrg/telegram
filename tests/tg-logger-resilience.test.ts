@@ -19,8 +19,14 @@ vi.mock("@/backend", () => ({ serviceBackend: {}, backendAs: vi.fn(), backendFor
 
 vi.mock("@/lib/redis-fallback-adapter", () => ({
   RedisFallbackAdapter: class {
-    has = async () => false
-    write = async () => {}
+    private store = new Map<string, unknown>()
+    has = async (key: string) => this.store.has(key)
+    write = async (key: string, value: unknown) => {
+      this.store.set(key, value)
+    }
+    delete = async (key: string) => {
+      this.store.delete(key)
+    }
   },
 }))
 const openItem = vi.hoisted(() => vi.fn(async (_item: unknown, _card: unknown) => {}))
@@ -207,5 +213,85 @@ describe("TgLogger messages that cannot be forwarded", () => {
 
     await expect(tgLogger.preDelete([message], "test", moderator)).resolves.toBeNull()
     expect(deleteMessage).toHaveBeenCalledWith(-1000000000099, 71)
+  })
+})
+
+describe("TgLogger reports", () => {
+  const reporter = { id: 1, is_bot: false, first_name: "Reporter" }
+  const message = {
+    message_id: 5,
+    date: 1,
+    chat: { id: -1001, type: "supergroup", title: "Test group" },
+    from: { id: 42, is_bot: false, first_name: "Target" },
+  } as Message
+
+  async function logger(sendMessage: (...args: unknown[]) => Promise<unknown>) {
+    const tgLogger = new TgLogger(-1000000000099, {
+      actionRequired: 10,
+      adminActions: 5,
+      autoModeration: 7,
+      banAll: 13,
+      deletedMessages: 130,
+      exceptions: 3,
+      grants: 402,
+      groupManagement: 33,
+    })
+    const coordinator = new ModuleCoordinator({ tgLogger }, async () => {
+      return {
+        api: {
+          sendMessage,
+          getChat: async () => ({}),
+          forwardMessages: async (_to: number, _from: number, ids: number[]) =>
+            ids.map((id) => ({ message_id: id + 100 })),
+        },
+        botInfo: { id: 7, is_bot: true, first_name: "Bot", username: "test_bot" },
+      } as unknown as ModuleShared
+    })
+    await coordinator.ready()
+    return tgLogger
+  }
+
+  it("lets a report be sent again when the first one could not be sent", async () => {
+    const sendMessage = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new GrammyError("refused", { ok: false, error_code: 400, description: "Bad Request" }, "sendMessage", {})
+      )
+      .mockResolvedValue({ message_id: 71 })
+    const tgLogger = await logger(sendMessage)
+
+    await expect(tgLogger.report(message, reporter)).resolves.toBe("ERROR")
+    await expect(tgLogger.report(message, reporter)).resolves.toBe("SENT")
+    await expect(tgLogger.report(message, reporter)).resolves.toBe("ALREADY_SENT")
+  })
+})
+
+describe("TgLogger grants", () => {
+  it("escapes the name of an actor without a Telegram account once", async () => {
+    const sendMessage = vi.fn().mockResolvedValue({ message_id: 71 })
+    const tgLogger = new TgLogger(-1000000000099, {
+      actionRequired: 10,
+      adminActions: 5,
+      autoModeration: 7,
+      banAll: 13,
+      deletedMessages: 130,
+      exceptions: 3,
+      grants: 402,
+      groupManagement: 33,
+    })
+    const coordinator = new ModuleCoordinator({ tgLogger }, async () => {
+      return {
+        api: { sendMessage },
+        botInfo: { id: 7, is_bot: true, first_name: "Bot", username: "test_bot" },
+      } as unknown as ModuleShared
+    })
+    await coordinator.ready()
+
+    const msg = await tgLogger.grants({
+      action: "INTERRUPT",
+      target: { id: 42, is_bot: false, first_name: "Target" },
+      by: { displayName: "Ada L. (dashboard)", telegramId: null },
+    })
+    expect(msg).toContain("*By:* Ada L\\. \\(dashboard\\)")
   })
 })
