@@ -41,6 +41,18 @@ describe("RedisFallbackAdapter while Redis is down", () => {
     expect(await adapter.has("report")).toBe(true)
   })
 
+  it("deletes a key whose last change was a deletion, even if it was written in between", async () => {
+    const { redis, adapter } = setup()
+    await adapter.write("report", true)
+    redis.isReady = false
+    await adapter.delete("report")
+    await adapter.write("report", true)
+    await adapter.delete("report")
+    expect(await adapter.has("report")).toBe(false)
+    await redis.reconnect()
+    expect(await adapter.has("report")).toBe(false)
+  })
+
   it("deletes a key on reconnection when nothing wrote it again", async () => {
     const { redis, adapter } = setup()
     await adapter.write("report", true)
