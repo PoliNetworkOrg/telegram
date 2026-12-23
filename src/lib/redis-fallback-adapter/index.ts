@@ -151,6 +151,8 @@ export class RedisFallbackAdapter<
       await this._write(key, value)
     } else {
       this.memoryCache.set(key, value)
+      // Written again after a deletion: the reconnection must not delete it
+      this.deletions.delete(key)
     }
   }
 
