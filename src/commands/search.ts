@@ -2,7 +2,9 @@ import { InlineKeyboard } from "grammy"
 import { serviceBackend } from "@/backend"
 import type { CommandAccess } from "@/commands/access"
 import { CommandsCollection } from "@/lib/managed-commands"
-import { fmt } from "@/utils/format"
+import { isFromGroupChat } from "@/utils/chat"
+import { fmt, fmtUser } from "@/utils/format"
+import { ephemeral } from "@/utils/messages"
 
 const LIMIT = 9
 
@@ -18,20 +20,27 @@ export const search = new CommandsCollection<CommandAccess>().createCommand({
   handler: async ({ context, args, repliedTo }) => {
     const res = await serviceBackend.tg.groups.search.query({ query: args.query, limit: LIMIT })
     if (res.count === 0) {
-      await context.reply(
-        fmt(({ n, b, i }) => [b`🔎 Group Search`, n`${i`Query:`} ${b`${args.query}`}`, b`❌ No results`], {
+      // only the requester sees it in groups
+      await ephemeral(
+        context,
+        fmt(({ n, b, i, code }) => [b`🔎 Group Search`, n`${i`Query:`} ${code`${args.query}`}`, b`❌ No results`], {
           sep: "\n",
         }),
-        { reply_parameters: repliedTo ? { message_id: repliedTo.message_id } : undefined }
+        {
+          link_preview_options: { is_disabled: true },
+          reply_parameters: repliedTo ? { message_id: repliedTo.message_id } : undefined,
+        }
       )
       return
     }
 
     const noInviteLink = res.groups.filter((g) => g.link === null)
     const reply = fmt(
-      ({ n, b, i }) => [
+      ({ n, b, i, code }) => [
         b`🔎 Group Search`,
-        n`${i`Query:`} ${b`${args.query}`}`,
+        // in code, so that Telegram does not turn the query into links
+        n`${i`Query:`} ${code`${args.query}`}`,
+        isFromGroupChat(context) ? n`${i`Requested by:`} ${fmtUser(context.from)}` : undefined,
         n`${i`Count:`} ${b`${res.count}`} (max ${LIMIT})`,
         ...(noInviteLink.length ? [b`\nGroups without invite link:`, ...noInviteLink.map((g) => n`- ${g.title}`)] : []),
       ],
