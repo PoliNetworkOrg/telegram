@@ -123,6 +123,7 @@ describe("campaign review card", () => {
     expect(text).toContain("same display name as 1 account already")
     expect(text).toContain("Promises easy daily earnings")
     expect(text).toContain("judging the profile alone")
+    expect(text).toContain("until you decide or it sends something suspicious")
     expect(text).toContain("Low suspicion")
     expect(text).toContain("it can write text only")
   })
