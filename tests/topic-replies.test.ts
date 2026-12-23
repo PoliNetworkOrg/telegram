@@ -165,6 +165,16 @@ describe("commands sent in a forum topic without replying", () => {
     await bot.handleUpdate(topicUpdate("help @admin", topicStart))
     expect(report).not.toHaveBeenCalled()
   })
+
+  it("tell the sender of a bare @admin that no report was sent", async () => {
+    await bot.handleUpdate(topicUpdate("help @admin", topicStart))
+    expect(sent.map((c) => c.method)).toEqual(["deleteMessage", "sendMessage"])
+    expect(sent[1].payload).toMatchObject({
+      text: expect.stringContaining("Report not sent"),
+      message_thread_id: 10,
+      ephemeral_message_parameters: { receiver_user_id: moderator.id },
+    })
+  })
 })
 
 describe("explicit replies in a forum topic", () => {
