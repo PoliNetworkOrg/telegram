@@ -1,13 +1,15 @@
+import { createHash, randomUUID } from "node:crypto"
 import { type ConnectionOptions, FlowProducer, type Job, Queue, Worker } from "bullmq"
-import { api } from "@/backend"
 import { env } from "@/env"
 import { Module } from "@/lib/modules"
 import { logger } from "@/logger"
+import { redis } from "@/redis"
 import { serialize } from "@/utils/serialize"
 import { throttleAsyncByKey } from "@/utils/throttle"
 import type { ModuleShared } from "@/utils/types"
 import { runWorkerWithRecovery } from "@/utils/worker-recovery"
 import { modules } from ".."
+import type { AuditBasis } from "../audit"
 import { type BanAll, type BanAllState, isBanAllState } from "../tg-logger/ban-all"
 import { Moderation } from "."
 import { executeBanAllJob } from "./ban-all-executor"
@@ -16,9 +18,12 @@ import {
   type BanAllFlow,
   type BanFlow,
   banAllFlowId,
+  banAllTargetId,
   BAN_ALL_QUEUE_CONFIG as CONFIG,
   createBanAllFlow,
 } from "./ban-all-flow"
+import { getBanAllChatIds, type LatestBanAll } from "./ban-all-guard"
+import { LatestBanAllStore } from "./ban-all-latest"
 
 /**
  * Utility type that get the Worker type for a Job
@@ -84,6 +89,8 @@ export class BanAllQueue extends Module<ModuleShared> {
   private orchestrator: WorkerFor<BanAllJob> = new Worker(
     CONFIG.ORCHESTRATOR_QUEUE,
     async (job) => {
+      // Recover the enqueue audit after a crash; the key makes repeated recovery harmless.
+      await this.auditFlow(job.data, job.timestamp)
       const state = await this.getProgress(job)
       await job.updateProgress(state)
       logger.info(
@@ -99,6 +106,8 @@ export class BanAllQueue extends Module<ModuleShared> {
   /** queue used to inspect executor backlog before accepting another flow */
   private execQueue = new Queue<BanJob>(CONFIG.EXECUTOR_QUEUE, { connection })
 
+  private latestOperations = new LatestBanAllStore(redis)
+
   /** Flow producer to create parent/child job batch in a single ban_all command */
   private flowProducer = new FlowProducer({ connection })
 
@@ -111,42 +120,110 @@ export class BanAllQueue extends Module<ModuleShared> {
     this.flowProducer.on("error", (error) => logger.error({ error }, "[BanAllQueue] Flow producer error"))
   }
 
-  private enqueueBanAll = serialize(async (banAll: BanAll, messageId: number, idempotencyKey?: string) => {
-    if (idempotencyKey) {
-      const existing = await this.orchestrateQueue.getJob(banAllFlowId(banAll.type, idempotencyKey))
-      if (existing) return { alreadyExisted: true, messageId: existing.data.messageId }
-    }
+  private enqueueBanAll = serialize(
+    async (banAll: BanAll, messageId: number, basis: AuditBasis, idempotencyKey?: string) => {
+      if (idempotencyKey) {
+        const existing = await this.orchestrateQueue.getJob(banAllFlowId(banAll.type, idempotencyKey))
+        if (existing) {
+          await this.auditFlow(existing.data, existing.timestamp)
+          return { alreadyExisted: true, messageId: existing.data.messageId }
+        }
+      }
 
-    const allGroups = await api.tg.groups.getAll.query()
-    const chats = allGroups.filter((g) => !g.hide).map((g) => g.telegramId)
-    const outstandingJobs = await this.execQueue.getJobCountByTypes(
+      // Two moderators can request the same operation at once: the second one joins the first.
+      const latest = await this.getLatestOperation(banAllTargetId(banAll))
+      if (latest?.type === banAll.type && latest.pendingMessageId !== null)
+        return { alreadyExisted: true, messageId: latest.pendingMessageId }
+
+      const chats = await getBanAllChatIds()
+      const outstandingJobs = await this.execQueue.getJobCountByTypes(
+        "active",
+        "waiting",
+        "paused",
+        "delayed",
+        "prioritized"
+      )
+      assertBanAllQueueCapacity(outstandingJobs, chats.length)
+
+      const audit = {
+        basis,
+        idempotencyKey: idempotencyKey
+          ? `tg-bot:ban-all:${createHash("sha256").update(banAllFlowId(banAll.type, idempotencyKey)).digest("hex")}`
+          : `tg-bot:ban-all:${randomUUID()}`,
+      }
+      // Operations on one target stay in order even when the clock does not move between them.
+      const requestedAt = Math.max(Date.now(), (latest?.requestedAt ?? 0) + 1)
+      const flow = createBanAllFlow(banAll, messageId, chats, idempotencyKey, audit, requestedAt)
+      // Store the recovery data atomically with the flow. Do not audit an insertion that failed.
+      await this.flowProducer.add(flow)
+      await this.auditFlow({ ...flow.data, audit }, requestedAt)
+      return { alreadyExisted: false, messageId }
+    }
+  )
+
+  public async initiateBanAll(banAll: BanAll, messageId: number, basis: AuditBasis, idempotencyKey?: string) {
+    return await this.enqueueBanAll(banAll, messageId, basis, idempotencyKey)
+  }
+
+  /** The latest operation accepted for this target, and whether it is still queued or running. */
+  public async getLatestOperation(targetId: number): Promise<LatestBanAll | null> {
+    // In this order, an operation that completes in between is still found in the second lookup.
+    const pending = await this.getPendingJob(targetId)
+    const recorded = await this.latestOperations.get(targetId)
+    if (pending && pending.timestamp >= (recorded?.requestedAt ?? 0))
+      return {
+        type: pending.data.banAll.type,
+        requestedAt: pending.timestamp,
+        pendingMessageId: pending.data.messageId,
+      }
+    return recorded && { ...recorded, pendingMessageId: null }
+  }
+
+  private async getPendingJob(targetId: number): Promise<BanAllJob | undefined> {
+    const jobs = await this.orchestrateQueue.getJobs([
       "active",
       "waiting",
-      "paused",
+      "waiting-children",
       "delayed",
-      "prioritized"
+      "prioritized",
+    ])
+    return (
+      jobs
+        // BullMQ leaves a hole for a job removed during the lookup
+        .filter((job) => job?.data && banAllTargetId(job.data.banAll) === targetId)
+        .sort((a, b) => b.timestamp - a.timestamp)[0]
     )
-    assertBanAllQueueCapacity(outstandingJobs, chats.length)
+  }
 
-    await api.tg.auditLog.create
-      .mutate({
-        adminId: banAll.reporter.id,
-        targetId: typeof banAll.target === "number" ? banAll.target : banAll.target.id,
+  private async auditFlow(data: BanAllFlow["data"], requestedAt: number): Promise<void> {
+    if (!data.audit) return // Jobs from the preceding bot release already wrote their audit.
+    const { banAll, audit } = data
+    const targetId = banAllTargetId(banAll)
+
+    const isLatest = await this.latestOperations
+      .record(targetId, { type: banAll.type, requestedAt })
+      .catch((error: unknown) => {
+        logger.error({ error, targetId }, "[BanAllQueue] Failed to record the latest operation")
+        return true
+      })
+    if (!isLatest) {
+      // The backend deletes the record of a BanAll when it is reverted: recording it again would bring the ban back.
+      logger.info({ targetId, type: banAll.type }, "[BanAllQueue] Superseded operation, its audit is not repeated")
+      return
+    }
+
+    await modules.get("audit").record(
+      {
         type: banAll.type === "BAN" ? "ban_all" : "unban_all",
-        reason: banAll.reason,
+        targetId,
         groupId: null,
         until: null,
-      })
-      .catch(() => {
-        logger.warn("[BanAllQueue] Failed to create audit log for ban all command")
-      })
-
-    await this.flowProducer.add(createBanAllFlow(banAll, messageId, chats, idempotencyKey))
-    return { alreadyExisted: false, messageId }
-  })
-
-  public async initiateBanAll(banAll: BanAll, messageId: number, idempotencyKey?: string) {
-    return await this.enqueueBanAll(banAll, messageId, idempotencyKey)
+        reason: banAll.reason,
+        basis: audit.basis,
+        actorId: banAll.reporter.id,
+      },
+      audit.idempotencyKey
+    )
   }
 
   private async getProgress(job: BanAllJob): Promise<BanAllState> {

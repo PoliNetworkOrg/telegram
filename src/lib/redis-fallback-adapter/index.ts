@@ -21,8 +21,8 @@ const defaultLogger: Logger = {
 interface RedisFallbackAdapterOptions<T, M extends RedisModules, F extends RedisFunctions, S extends RedisScripts> {
   /** Redis client instance, or options to create one */
   redis: RedisClientType<M, F, S> | RedisClientOptions<M, F, S>
-  /** Time to live for each entry in seconds, uses redis' EXPIRE command */
-  ttl?: number
+  /** Time to live for each entry in seconds, or how to tell it from the entry; uses redis' EX option */
+  ttl?: number | ((value: T) => number)
   /**
    * Prefix for each key stored in redis, to avoid collisions, if not provided a
    * default one will be used to ensure uniqueness across multiple instances
@@ -52,7 +52,7 @@ export class RedisFallbackAdapter<
   private prefix: string
   // In-memory cache used when Redis is not available
   private memoryCache: Map<string, T> = new Map()
-  // temporary store for keys that need to be deleted once redis is back (used when delete does not find the key in memoryCache)
+  // temporary store for keys that need to be deleted once redis is back (a later write takes the key out)
   private deletions: Set<string> = new Set()
   private redisClient: RedisClientType<M, F, S>
   private logger: Logger = defaultLogger
@@ -97,7 +97,8 @@ export class RedisFallbackAdapter<
     return `${this.prefix}:${k}`
   }
 
-  private ready(): boolean {
+  /** Whether Redis is reachable. While it is not, entries stored in Redis read as missing. */
+  ready(): boolean {
     return this.redisClient.isOpen && this.redisClient.isReady
   }
 
@@ -122,10 +123,10 @@ export class RedisFallbackAdapter<
    * @param value The value to write.
    */
   private async _write(key: string, value: T) {
-    await this.redisClient.set(this.getKey(key), this.stringify(value))
-    if (this.options.ttl) {
-      await this.redisClient.expire(this.getKey(key), this.options.ttl)
-    }
+    const { ttl: option } = this.options
+    const ttl = typeof option === "function" ? option(value) : option
+    // One command: an entry never stays without its expiry
+    await this.redisClient.set(this.getKey(key), this.stringify(value), ttl ? { EX: ttl } : undefined)
   }
 
   /**
@@ -150,6 +151,8 @@ export class RedisFallbackAdapter<
       await this._write(key, value)
     } else {
       this.memoryCache.set(key, value)
+      // Written again after a deletion: the reconnection must not delete it
+      this.deletions.delete(key)
     }
   }
 
@@ -157,8 +160,9 @@ export class RedisFallbackAdapter<
     if (this.ready()) {
       await this._delete(key)
     } else {
-      // Try to delete from memory cache, if not found add to deletions set
-      if (!this.memoryCache.delete(key)) this.deletions.add(key)
+      // Queued even when found in memory: Redis may hold an older value of the key
+      this.memoryCache.delete(key)
+      this.deletions.add(key)
     }
   }
 

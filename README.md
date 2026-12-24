@@ -27,8 +27,9 @@ Our new telegram bot.
 ## Campaign spam protection
 
 The campaign guard detects the short recruitment and fraud campaigns currently sent across the network. It uses
-normalized message signatures, a narrow lure lexicon, Telegram mentions and links, contact-card names, inline-bot
-metadata, URL domains, recent joins, and repetition across distinct authors and chats. It never bans on language,
+normalized message signatures, a campaign lexicon, text disguises, suspicious edits, automatic replies, Telegram
+mentions and links, contact-card names, inline-bot metadata, URL domains, recent joins, and repetition across distinct
+authors and chats. It never bans on language,
 an undocumented Telegram user-ID cutoff, a phone prefix, or profile metadata alone.
 
 Protection and the first-post join gate are always active; no feature-specific environment variables are needed.
@@ -43,6 +44,24 @@ IDs for 30 days. Raw message retention does not change.
 
 High-precision lures such as `收米`, `日入`, `上车吃肉`, `洗资`, `聘群演`, `注册送`, and `两分钟一单` can quarantine a
 Han-script message without requiring an `@mention`. Broad terms such as `米`, `学籍`, or `群演` do not match alone.
+`src/middlewares/campaign-spam/lexicon.ts` groups the known slang by topic (money mules, paid group members, cheap
+iPhones, gambling, and so on) and includes the homophones that spammers use to dodge filters, such as `进裙` for `进群`.
+A strong phrase is enough on its own, even for an established member, so it must have no ordinary use. Weak ones, which
+students also write, count only next to another topic and a promise of earnings. Before adding a strong phrase, look for
+ordinary words that contain the same characters (`清洗资料` contains `洗资`) and add them to the negative tests. The
+matched topics are what moderators read under "What it says", so give every new topic a plain description in
+`review-card.ts`.
+
+These signals work in any language:
+
+- Disguises: messages that are only an amount with letters for zeros (`9Ooo+`), and words hidden with invisible or
+  lookalike characters. Words spelled with custom emoji, and a few words that mix Latin and Cyrillic letters, need a new
+  or otherwise suspicious sender.
+- Edits: a message replaced by an advertisement after posting. The guard compares the edit with the stored original;
+  fixing a typo or adding a link to the same text does not match.
+- Automatic replies: a new member who answers people at least twice with 20 or more characters within three seconds.
+- Display names that are advertisements, on a first post or within a day of joining.
+
 Contact cards are inspected through their display name and phone number, but the phone is HMAC-protected before any
 evidence is stored.
 
@@ -53,12 +72,24 @@ Examples:
 - Match and BanAll: the same normalized campaign signature from 4 authors in 2 chats over 4 hours.
 - Do not match: `大家好，我是交换生，请问今天的课程在哪个教室？`.
 - Do not match: an established member sharing a contact named `王小明`.
+- Do not match: `有没有兼职推荐？想周末打工`, `验证码是六位数`, or `有人收米兰理工的教材吗`.
 
 Reputation is learned from confirmed campaigns and moderator decisions. The join gate also checks each applicant's
 existing BanAll and UnbanAll audit history, so previously banned targets work immediately.
 
-Quarantined messages create an action-required review with `Confirm BanAll` and `Release` buttons. Confirming trains
-the signature, account, and display-name reputation. Releasing removes learned reputation and restores permissions.
+Quarantined messages create an action-required review with `Confirm BanAll` and `Release` buttons. The guard forwards
+the message to that topic before deleting it, then replies to it with a card that explains, without detector jargon,
+who wrote it and where, what it says, what it said before an edit, and why it was flagged. For text in a non-Latin
+script, `Translate` opens Google Translate; the text leaves Telegram only when someone reading the topic presses it. The
+decision and its author are added to the card. If the mute or the card fails after the message was deleted, the
+forwarded copy stays in the topic without a card.
+
+The first quarantine mutes the account for ten minutes. If the account offends again in the same chat while its review
+is undecided, it is muted for one day and a new card, with the attempt count, replaces the previous one.
+
+Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
+message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also ban
+whoever writes `每天5`. Releasing removes learned reputation and restores permissions.
 Unrelated BanAll, unban, and unmute actions do not alter campaign reputation. Retained evidence includes hashes for
 button URLs and domains, mention targets, and inline-bot usernames. Telemetry records the classifier version, actual
 join outcomes, first-post catches, and campaign review feedback.
@@ -72,7 +103,8 @@ ordinary first-post restriction lasts for up to seven days and is removed after 
 beyond the freshness window does not bypass first-post review. The gate declines exact campaign user IDs and exact
 display-name fingerprints repeated by three confirmed campaign accounts. A partial exact match or a no-username
 profile containing several campaign markers stays read-only for moderator review; one benign post and the ordinary
-timeout cannot clear that review hold. Review permissions, callback data, pending state, and replay protection share a
+timeout cannot clear that review hold. Names that many people share, such as `A`, `gg`, or a single first name, never
+count as a match. Review permissions, callback data, pending state, and replay protection share a
 bounded 365-day lifecycle. If the review item cannot be delivered, the account falls back to the ordinary first-post
 path. Profile metadata alone never triggers an automatic decline.
 
@@ -80,3 +112,79 @@ Console logs use the `[CampaignSpam]` prefix through the existing Pino logger. T
 first-post classifications with reasons and cross-chat counts, join decisions and restrictions, first-post releases,
 review delivery, local bans, network BanAll starts, moderator decisions, and dependency failures. Identifiers let
 operators correlate actions without logging raw message text, contact details, or the fingerprint secret.
+
+## Moderation from the dashboard
+
+The cards that wait for a moderator (user reports, campaign spam reviews, messages sent with a grant) are also shown in
+the admin dashboard, which can press the same buttons. `src/modules/moderation-items` keeps a record of each card,
+sealed in Redis, and sends its whole state to the backend's `tg.moderation.sync` whenever it changes. Updates wait in a
+queue that survives a restart, so a backend that is down, or does not know the procedure yet, only delays them.
+
+A button pressed in the dashboard arrives on the WebSocket as `pressModerationButton` and runs the button's own
+callback, as the moderator's Telegram account and in the same per-user queue as presses in Telegram: permissions,
+replies on the card and audit records are the same. Cards posted before this module existed work only in Telegram.
+
+Going back to a version without this module leaves the cards working in Telegram, but the dashboard does not learn what
+is decided meanwhile: after upgrading again those cards can look open there until they expire. Pressing their buttons is
+safe, because an action already taken is not repeated.
+
+To add a button to one of these menus, give it an `id`, return an `outcome` when it takes effect, and add both to the
+backend's `src/moderation/contract.ts` first.
+
+## IdP authorization
+
+The bot uses `@polinetwork/auth-kit` to obtain a cached `client_credentials` token with
+`private_key_jwt`. Register a separate `telegram-bot` client in the IdP and link it to the backend
+resource. Its scopes are `backend:tg:read`, `backend:tg:ingest`, `backend:tg:groups:sync`,
+`backend:tg:audit`, `backend:tg:act-as` and `backend:tg:events`. The IdP stores its public JWKS;
+inject the private JWK from the bot's Key Vault as `OAUTH_BOT_PRIVATE_JWK` (JSON with `kid`, `alg`
+and private key material). Never put the key in the repository or logs.
+
+`IDP_PUBLIC_URL`, `OAUTH_BACKEND_RESOURCE_URI`, `OAUTH_BOT_CLIENT_ID` and
+`OAUTH_BOT_PRIVATE_JWK` are required; startup fails without them. The bot never calls the backend
+anonymously. `IDP_INTERNAL_URL` optionally routes token requests inside the cluster; assertion
+audiences retain the public token URL. `BACKEND_URL` continues to be a host and port, without a URL
+scheme, matching the existing backend transport.
+
+Each human update gets an isolated actor client (`ctx.backend`, `X-PN-Actor: telegram:<id>`).
+Service-only operations, including buffered message/user ingestion, group synchronization,
+ban-all execution and audit writes, use `serviceBackend`. Commands running inside grammY
+conversations reconstruct the actor client from their sender because conversation state cannot
+persist a tRPC client. A batch belongs to one client and cannot mix actors. Backend calls have a
+10-second transport timeout; a `401` invalidates the token and retries once. Other errors never
+fall back to anonymous transport. The socket authenticates with `auth.token`; a server expiry
+disconnect triggers reconnect, and rejected handshakes invalidate the token with retry backoff.
+
+Commands, callback menus and target checks act on the IdP permissions resolved through
+`tg.access.resolve` (RFC v3 §10.2). An unavailable actor check denies actions; native chat
+administrators (Telegram status `administrator` or `creator`) retain the documented chat-local
+shortcut, which replaces the removed `tg_group_admins` table. Immunity (`tg:immune`) applies to every
+ban-all entry point at enqueue; jobs already accepted continue without permission rechecks.
+`/getroles` lists the IdP permissions. Roles are managed in the IdP, so the bot no longer has
+`/addrole`, `/delrole` or `/link`.
+
+Moderation audit records use `tg.auditLog.record` and a Redis outbox with stable idempotency keys,
+actor IDs and the basis (`idp_permission`, `telegram_chat_admin`, `automatic`, `telegram_ui`).
+Automatic actions have no human actor; the backend flags `idp_permission` records that the
+snapshot does not back for review.
+Redis hashes and a due-time sorted set are changed atomically. Backend outages retry with capped
+exponential backoff; permanent input errors move to `audit-outbox:dead` for inspection. Enable
+Redis AOF, use persistent storage and a non-evicting policy for the audit data. Shutdown keeps
+Redis alive until the runner, buffered storage and module workers stop. If Redis cannot store a
+record, the bot attempts direct delivery; if both systems fail the full record is logged as lost.
+This fallback is best effort: durability requires functioning persistent Redis, and a crash
+between a Telegram action and its outbox write can still lose that action's audit record. Ban-all
+flow creation persists audit recovery data atomically with the job. Audit delivery starts only
+after a confirmed insertion; caller retries and the resumed orchestrator deliver the same key,
+so a crash in between is recovered without duplicate history. Older jobs without this recovery
+data keep their original behavior.
+
+Grant socket messages name their author with the `{ sub, telegramId, displayName }` actor. A
+dashboard user without a linked Telegram account can therefore be shown by display name in the
+grants topic.
+
+Validate token acquisition, service-only ingestion, actor isolation, socket expiry/reconnect and
+audit retry/deduplication in a test environment. Unit tests do not verify real IdP, Telegram or Key
+Vault connectivity. Keep Redis persistence so pending audits survive a rollback/restart. Bot images
+from before this cleanup still call the backend anonymously, which the backend refuses since
+v4.0.1 (it no longer has `LEGACY_ANONYMOUS`), so they cannot be rolled back to.

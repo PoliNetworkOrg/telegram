@@ -1,17 +1,22 @@
 import { GrammyError, InlineKeyboard } from "grammy"
-import type { Message, User } from "grammy/types"
+import type { Message, MessageEntity, User } from "grammy/types"
+import { newKeyboardId } from "@/lib/menu"
 import { Module } from "@/lib/modules"
 import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
 import { redis } from "@/redis"
-import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate } from "@/utils/bot-resilience"
+import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate, networkErrorCode } from "@/utils/bot-resilience"
 import { groupMessagesByChat, stripChatId } from "@/utils/chat"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
+import { redactBotToken } from "@/utils/redact"
 import type { ModuleShared } from "@/utils/types"
 import { after } from "@/utils/wait"
 import { modules } from ".."
 import { BanAllQueueCapacityError } from "../moderation/ban-all-flow"
-import type { ModerationAction, PreDeleteResult } from "../moderation/types"
+import { findBanAllRejection } from "../moderation/ban-all-guard"
+import { type BanAllEntryPoint, isBanAllImmune } from "../moderation/ban-all-immunity"
+import type { ModerationAction, Moderator, PreDeleteResult } from "../moderation/types"
+import { grantedMessageItem, reportItem } from "../moderation-items/item"
 import { type BanAll, getBanAllText } from "./ban-all"
 import { grantCreatedMenu, grantMessageMenu } from "./grants"
 import { getReportText, type Report, reportMenu } from "./report"
@@ -21,6 +26,8 @@ type REPORT_RESULT = "SENT" | "ALREADY_SENT" | "ERROR"
 
 export type BanAllStartResult = {
   started: boolean
+  /** Not started because the target is already banned from the whole network. */
+  alreadyBanned?: boolean
   message: string
 }
 
@@ -33,6 +40,14 @@ type Topics = {
   exceptions: number
   groupManagement: number
   grants: number
+}
+
+function fmtGrantActor(actor: Types.GrantActor): string {
+  if ("id" in actor) return fmtUser(actor)
+  // Plain text: the template it is put in escapes it once.
+  return actor.telegramId === null
+    ? actor.displayName
+    : fmtUser({ id: actor.telegramId, first_name: actor.displayName })
 }
 
 const MOD_ACTION_TITLE = (props: ModerationAction) =>
@@ -83,7 +98,8 @@ export class TgLogger extends Module<ModuleShared> {
       })
   }
 
-  private async forward(topicId: number, chatId: number, messageIds: number[]): Promise<number[]> {
+  /** @returns the forwarded copies, or `null` if the messages exist but Telegram does not allow forwarding them. */
+  private async forward(topicId: number, chatId: number, messageIds: number[]): Promise<number[] | null> {
     if (messageIds.length === 0) return []
 
     try {
@@ -101,6 +117,11 @@ export class TgLogger extends Module<ModuleShared> {
           logger.warn({ e }, "[TgLogger:forward] Message(s) to forward not found")
         } else if (e.description.includes("MESSAGE_ID_INVALID")) {
           logger.warn({ e, chatId, messageIds }, "[TgLogger:forward] Message ID(s) is not valid for telegram API")
+        } else if (e.description.includes("can't be forwarded")) {
+          // Nothing went wrong. Two wordings: "messages can't be forwarded" for service and protected messages,
+          // "message has protected content and can't be forwarded" when the whole chat is protected.
+          logger.warn({ e, chatId, messageIds }, "[TgLogger:forward] Telegram does not allow forwarding the message(s)")
+          return null
         } else {
           await this.exception({ type: "BOT_ERROR", error: e }, "TgLogger.forward")
           logger.error({ e }, "[TgLogger:forward] There was an error while trying to forward a message")
@@ -110,6 +131,14 @@ export class TgLogger extends Module<ModuleShared> {
       }
     }
     return []
+  }
+
+  /** Explains in a topic why some messages have no forwarded copy there. */
+  private async logMissingCopy(topicId: number, count: number): Promise<Message | null> {
+    return await this.log(
+      topicId,
+      fmt(({ i }) => i`${count} message(s) without a copy: Telegram does not allow forwarding them`)
+    )
   }
 
   public async report(message: Message, reporter: User): Promise<REPORT_RESULT> {
@@ -123,29 +152,67 @@ export class TgLogger extends Module<ModuleShared> {
 
     const report: Report = { message, reporter } as Report
     const reportText = getReportText(report, invite_link)
-    const reply_markup = await reportMenu(report)
+    const itemId = newKeyboardId()
+    const reply_markup = await reportMenu(report, itemId)
     const reportMsg = await this.log(this.topics.actionRequired, reportText, {
       reply_markup,
       disable_notification: false,
     })
 
-    if (!reportMsg) return "ERROR"
+    if (!reportMsg) {
+      // Nobody was notified: let the next report try again.
+      await this.reportStorage.delete(reportKey).catch(() => {})
+      return "ERROR"
+    }
+    await modules.get("moderationItems").open(reportItem(itemId, report), { messageId: reportMsg.message_id })
 
-    await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
+    const copies = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
+    if (!copies) await this.logMissingCopy(this.topics.actionRequired, 1)
     return "SENT"
   }
 
-  /** Sends an actionable moderation item and forwards its source message when available. */
-  public async actionRequired(text: string, replyMarkup: InlineKeyboard, sourceMessage?: Message): Promise<boolean> {
+  /**
+   * Forwards a message to the action-required topic so moderators can still see it after its deletion.
+   * Call this before deleting the message: Telegram cannot forward it afterwards.
+   */
+  public async preserveEvidence(message: Message): Promise<number | null> {
+    const evidenceIds = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
+    return evidenceIds?.[0] ?? null
+  }
+
+  /** Removes preserved evidence that no moderation item refers to. */
+  public async discardEvidence(evidenceId: number): Promise<void> {
+    await this.shared.api.deleteMessage(this.groupId, evidenceId).catch((error: unknown) => {
+      logger.warn({ error, evidenceId }, "[TgLogger] Failed to discard moderation evidence")
+    })
+  }
+
+  /** Sends an actionable moderation item, as a reply to its evidence when available. */
+  public async actionRequired(
+    { text, entities }: { text: string; entities: MessageEntity[] },
+    replyMarkup: InlineKeyboard,
+    evidenceId?: number | null
+  ): Promise<number | null> {
     const sent = await this.log(this.topics.actionRequired, text, {
+      entities,
+      parse_mode: undefined, // the entities already carry the formatting: opt out of the default MarkdownV2
       reply_markup: replyMarkup,
       disable_notification: false,
+      ...(evidenceId ? { reply_parameters: { message_id: evidenceId, allow_sending_without_reply: true } } : {}),
     })
-    if (!sent) return false
-    if (sourceMessage) {
-      await this.forward(this.topics.actionRequired, sourceMessage.chat.id, [sourceMessage.message_id])
-    }
-    return true
+    return sent?.message_id ?? null
+  }
+
+  /** Replaces the buttons of an outdated moderation item with a link to the one that took its place. */
+  public async supersedeActionRequired(outdatedMessageId: number, currentMessageId: number): Promise<void> {
+    const url = `https://t.me/c/${stripChatId(this.groupId)}/${this.topics.actionRequired}/${currentMessageId}`
+    await this.shared.api
+      .editMessageReplyMarkup(this.groupId, outdatedMessageId, {
+        reply_markup: new InlineKeyboard().url("↪️ Replaced by a newer report", url),
+      })
+      .catch((error: unknown) => {
+        logger.warn({ error, outdatedMessageId }, "[TgLogger] Failed to supersede a moderation item")
+      })
   }
 
   // NOTE: this does not delete the messages
@@ -178,35 +245,92 @@ export class TgLogger extends Module<ModuleShared> {
     if (!sent) return isAutomatic ? unloggedResult : null
 
     const forwardedIds: number[] = []
+    let unforwardableCount = 0
     for (const [chatId, mIds] of groupMessagesByChat(messages)) {
       if (mIds.length === 0) continue
-      forwardedIds.push(...(await this.forward(this.topics.deletedMessages, chatId, mIds)))
+      const ids = await this.forward(this.topics.deletedMessages, chatId, mIds)
+      if (ids) forwardedIds.push(...ids)
+      else unforwardableCount += mIds.length
     }
 
-    logger.debug({ forwardedIds }, "preDel")
+    logger.debug({ forwardedIds, unforwardableCount }, "preDel")
 
-    if (forwardedIds.length === 0) {
+    const logMessageIds = [sent.message_id, ...forwardedIds]
+    if (unforwardableCount > 0) {
+      // they can still be deleted
+      const note = await this.logMissingCopy(this.topics.deletedMessages, unforwardableCount)
+      if (note) logMessageIds.push(note.message_id)
+    } else if (forwardedIds.length === 0) {
       void this.shared.api.deleteMessage(this.groupId, sent.message_id).catch(() => {})
       return isAutomatic ? unloggedResult : null
     }
 
     return {
-      logMessageIds: [sent.message_id, ...forwardedIds],
-      count: forwardedIds.length,
+      logMessageIds,
+      count: forwardedIds.length + unforwardableCount,
       link: `https://t.me/c/${stripChatId(this.groupId)}/${this.topics.deletedMessages}/${sent.message_id}`,
     }
   }
 
+  /**
+   * Starts a network-wide ban or unban. The authorization of `reporter` is checked by the caller;
+   * the target's immunity is checked here, once, for every entry point (RFC v3 §10.3), and so is whether the
+   * operation has anything to do: no BAN for who is already banned everywhere, no UNBAN for who is banned nowhere.
+   */
   public async banAll(
     target: User | number,
-    reporter: User,
+    reporter: Moderator,
     type: "BAN" | "UNBAN",
+    entryPoint: BanAllEntryPoint,
     reason?: string,
     idempotencyKey?: string
   ): Promise<BanAllStartResult> {
+    const targetId = typeof target === "number" ? target : target.id
+    if (type === "BAN") {
+      const immune = await isBanAllImmune(targetId).catch((error: unknown) => {
+        logger.error({ error, targetId, entryPoint }, "[banall] Cannot check the target's immunity")
+        return null
+      })
+      if (immune === null)
+        return {
+          started: false,
+          message: fmt(({ n }) => n`Cannot check whether this user is immune, try again later.`),
+        }
+      if (immune)
+        return { started: false, message: fmt(({ n }) => n`This user has special roles so cannot be banned.`) }
+    }
+
+    try {
+      const rejection = await findBanAllRejection(this.shared.api, type, targetId, () =>
+        modules.get("banAll").getLatestOperation(targetId)
+      )
+      if (rejection?.code === "IN_PROGRESS")
+        return { started: true, message: fmt(({ b }) => b`${type} All was already started.`) }
+      if (rejection?.code === "ALREADY_BANNED")
+        return {
+          started: false,
+          alreadyBanned: true,
+          message: fmt(({ n }) => n`This user is already banned from all groups`),
+        }
+      if (rejection?.code === "NOT_BANNED")
+        return {
+          started: false,
+          message:
+            rejection.inaccessible === 0
+              ? fmt(({ n }) => n`This user is not banned in any group`)
+              : fmt(({ n }) => n`No ban found, but the bot cannot access ${rejection.inaccessible} group(s)`),
+        }
+    } catch (error) {
+      logger.error({ error, targetId, type, entryPoint }, "[banall] Cannot check the target's bans")
+      return {
+        started: false,
+        message: fmt(({ n }) => n`Cannot check whether this user is already banned, try again later.`),
+      }
+    }
+
     const banAll: BanAll = {
       type,
-      reporter: reporter,
+      reporter: reporter.user,
       reason,
       target,
       state: {
@@ -229,7 +353,7 @@ export class TgLogger extends Module<ModuleShared> {
     }
 
     try {
-      const start = await modules.get("banAll").initiateBanAll(banAll, msg.message_id, idempotencyKey)
+      const start = await modules.get("banAll").initiateBanAll(banAll, msg.message_id, reporter.basis, idempotencyKey)
       if (start.alreadyExisted) {
         await this.shared.api
           .editMessageText(
@@ -468,15 +592,24 @@ export class TgLogger extends Module<ModuleShared> {
           ],
           { sep: "\n" }
         )
-        const usageMenu = await grantMessageMenu({
-          target: props.from,
-          interrupted: false,
-          deleted: false,
-          chatId: props.chat.id,
-          message: props.message,
-        })
-        await this.log(this.topics.grants, msg, { reply_markup: usageMenu, disable_notification: false })
-        await this.forward(this.topics.grants, props.chat.id, [props.message.message_id])
+        const itemId = newKeyboardId()
+        const usageMenu = await grantMessageMenu(
+          {
+            target: props.from,
+            interrupted: false,
+            deleted: false,
+            chatId: props.chat.id,
+            message: props.message,
+          },
+          itemId
+        )
+        const card = await this.log(this.topics.grants, msg, { reply_markup: usageMenu, disable_notification: false })
+        if (card)
+          await modules
+            .get("moderationItems")
+            .open(grantedMessageItem(itemId, props.message, props.from), { messageId: card.message_id })
+        const copies = await this.forward(this.topics.grants, props.chat.id, [props.message.message_id])
+        if (!copies) await this.logMissingCopy(this.topics.grants, 1)
         return msg
       }
 
@@ -485,7 +618,7 @@ export class TgLogger extends Module<ModuleShared> {
           ({ n, b }) => [
             b`✳ New Grant`,
             n`${b`Target:`} ${fmtUser(props.target)}`,
-            n`${b`By:`} ${fmtUser(props.by)}`,
+            n`${b`By:`} ${fmtGrantActor(props.by)}`,
             props.reason ? n`${b`Reason:`} ${props.reason}` : undefined,
             n`\n${b`Valid since:`} ${fmtDate(props.since)}`,
             n`${b`Valid until:`} ${fmtDate(props.until)}`,
@@ -503,7 +636,7 @@ export class TgLogger extends Module<ModuleShared> {
           ({ n, b }) => [
             b`🛑 Grant Interruption`,
             n`${b`Target:`} ${fmtUser(props.target)}`,
-            n`${b`By:`} ${fmtUser(props.by)}`,
+            n`${b`By:`} ${fmtGrantActor(props.by)}`,
           ],
           { sep: "\n" }
         )
@@ -545,6 +678,7 @@ export class TgLogger extends Module<ModuleShared> {
             b`🚨 grammY HTTP Error`,
             n`${props.error.name}`,
             i`${props.error.message}`,
+            n`${b`Cause:`} ${networkErrorCode(props.error) ?? "unknown"}`,
             b`Stack:`,
             codeblock`${JSON.stringify(props.error.stack ?? "stack trace not available", null, 2)}`,
             skip`${contextFmt}`,
@@ -588,7 +722,7 @@ export class TgLogger extends Module<ModuleShared> {
         msg = fmt(
           ({ b, codeblock, skip }) => [
             b`‼ Unknown Error`,
-            codeblock`${JSON.stringify(props.error, null, 2)}`,
+            codeblock`${redactBotToken(JSON.stringify(props.error, null, 2) ?? String(props.error))}`,
             skip`${contextFmt}`,
           ],
           {

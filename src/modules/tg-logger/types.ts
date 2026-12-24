@@ -1,4 +1,4 @@
-import type { GrammyError, HttpError } from "grammy"
+import { GrammyError, HttpError } from "grammy"
 import type { Chat, Message, User } from "grammy/types"
 
 export type BanAllLog = {
@@ -32,6 +32,14 @@ export type ExceptionLog =
       type: "UNKNOWN"
       error: unknown
     }
+
+/** Picks the report that fits a caught error. */
+export function toExceptionLog(error: unknown): ExceptionLog {
+  if (error instanceof GrammyError) return { type: "BOT_ERROR", error }
+  if (error instanceof HttpError) return { type: "HTTP_ERROR", error }
+  if (error instanceof Error) return { type: "GENERIC", error }
+  return { type: "UNKNOWN", error }
+}
 
 export type GroupLinkRegenerationFailure = {
   telegramId: number
@@ -80,6 +88,9 @@ export type GroupManagement =
       reason: string
     }
 
+/** Who created or interrupted a grant: a Telegram user, or a dashboard user known by name only. */
+export type GrantActor = User | { displayName: string; telegramId: number | null }
+
 export type GrantLog = {} & (
   | {
       action: "USAGE"
@@ -90,7 +101,7 @@ export type GrantLog = {} & (
   | {
       action: "CREATE"
       target: User
-      by: User
+      by: GrantActor
       since: Date
       until: Date
       reason?: string
@@ -98,6 +109,6 @@ export type GrantLog = {} & (
   | {
       action: "INTERRUPT"
       target: User
-      by: User
+      by: GrantActor
     }
 )

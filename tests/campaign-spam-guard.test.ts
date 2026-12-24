@@ -11,22 +11,20 @@ import type { Context } from "@/utils/types"
 
 vi.mock("@/env", () => ({ env: { BOT_TOKEN: "test-token-for-campaign-fingerprints-123456" } }))
 vi.mock("@/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
-vi.mock("@/backend", () => ({
-  api: {
+vi.mock("@/backend", () => {
+  // Nobody holds IdP permissions or grants.
+  const client = {
     tg: {
-      permissions: { getRoles: { query: vi.fn().mockResolvedValue({ roles: [] }) } },
-      grants: { checkUser: { query: vi.fn().mockResolvedValue({ isGranted: false }) } },
+      access: { resolve: { query: vi.fn().mockResolvedValue({}) } },
       auditLog: { getById: { query: vi.fn().mockResolvedValue([]) } },
     },
-  },
-}))
+  }
+  return { serviceBackend: client, backendFor: () => client }
+})
 vi.mock("@/modules", () => ({ modules: {} }))
 vi.mock("@/modules/moderation", () => ({ Moderation: {} }))
 vi.mock("@/modules/telemetry", async () => import("@/modules/telemetry/middleware"))
-vi.mock("@/middlewares/campaign-spam/review", () => ({
-  campaignSpamReviewKeyboard: vi.fn(),
-  campaignSpamReviewText: vi.fn(),
-}))
+vi.mock("@/middlewares/campaign-spam/review", () => ({ campaignSpamReviewKeyboard: vi.fn() }))
 vi.mock("@/middlewares/campaign-spam/service", () => ({
   campaignSpamReputation: {
     inspectJoin: vi.fn(),

@@ -1,4 +1,5 @@
 import type { FlowJob, JobsOptions } from "bullmq"
+import type { AuditBasis } from "../audit"
 import type { BanAll } from "../tg-logger/ban-all"
 
 export const BAN_ALL_QUEUE_CONFIG = {
@@ -36,6 +37,8 @@ export interface BanAllFlow extends FlowJob {
   data: {
     banAll: BanAll
     messageId: number
+    /** Persisted with the flow so a restart can recover its audit record. Absent on older jobs. */
+    audit?: { basis: AuditBasis; idempotencyKey: string }
   }
   children: BanFlow[]
 }
@@ -94,6 +97,10 @@ export function assertBanAllQueueCapacity(outstandingJobs: number, requestedJobs
   throw new BanAllQueueCapacityError(outstandingJobs, requestedJobs, maximumJobs)
 }
 
+export function banAllTargetId({ target }: BanAll): number {
+  return typeof target === "number" ? target : target.id
+}
+
 /** Creates a stable parent job ID for retry-safe network moderation. */
 export function banAllFlowId(type: BanAll["type"], idempotencyKey: string): string {
   return `ban-all-${type.toLowerCase()}-${idempotencyKey}`
@@ -104,10 +111,12 @@ export function createBanAllFlow(
   banAll: BanAll,
   messageId: number,
   chats: number[],
-  idempotencyKey?: string
+  idempotencyKey?: string,
+  audit?: BanAllFlow["data"]["audit"],
+  requestedAt = Date.now()
 ): BanAllFlow {
   const banType = banAll.type === "BAN" ? "ban" : "unban"
-  const targetId = typeof banAll.target === "number" ? banAll.target : banAll.target.id
+  const targetId = banAllTargetId(banAll)
   const parentJobId = idempotencyKey ? banAllFlowId(banAll.type, idempotencyKey) : undefined
   const parentOptions = parentJobId
     ? {
@@ -120,8 +129,8 @@ export function createBanAllFlow(
   return {
     name: `${banType}_all`,
     queueName: BAN_ALL_QUEUE_CONFIG.ORCHESTRATOR_QUEUE,
-    data: { banAll, messageId },
-    opts: parentOptions,
+    data: { banAll, messageId, ...(audit ? { audit } : {}) },
+    opts: { ...parentOptions, timestamp: requestedAt },
     children: chats.map((chatId) => ({
       name: banType,
       queueName: BAN_ALL_QUEUE_CONFIG.EXECUTOR_QUEUE,

@@ -1,18 +1,18 @@
 import type { ConversationData, VersionedState } from "@grammyjs/conversations"
 import { Point } from "@influxdata/influxdb-client"
-import { api } from "@/backend"
 import { type CommandScopedContext, ManagedCommands } from "@/lib/managed-commands"
 import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
 import { modules } from "@/modules"
 import type { TelemetryContextFlavor } from "@/modules/telemetry"
+import { toExceptionLog } from "@/modules/tg-logger/types"
 import { redis } from "@/redis"
 import { fmt } from "@/utils/format"
 import { ephemeral } from "@/utils/messages"
-import type { Context, Role } from "@/utils/types"
+import type { Context } from "@/utils/types"
 import { printCtxFrom } from "@/utils/users"
+import { authorizeCommand, type CommandAccess } from "./access"
 import { invite } from "./invite"
-import { linkAdminDashboard } from "./link-admin-dashboard"
 import { management } from "./management"
 import { moderation } from "./moderation"
 import { pin } from "./pin"
@@ -25,7 +25,9 @@ const adapter = new RedisFallbackAdapter<VersionedState<ConversationData>>({
   logger,
 })
 
-export const commands = new ManagedCommands<Role, Context, TelemetryContextFlavor<CommandScopedContext>>({
+type ConversationContext = TelemetryContextFlavor<CommandScopedContext>
+
+export const commands = new ManagedCommands<Context, ConversationContext, CommandAccess>({
   adapter,
   plugins: [
     (ctx, next) => {
@@ -79,7 +81,7 @@ export const commands = new ManagedCommands<Role, Context, TelemetryContextFlavo
       logger.error({ error }, `[ManagedCommands] Error in handler for command '/${command.trigger}'`)
       await modules
         .get("tgLogger")
-        .exception({ type: "UNKNOWN", error }, "managedCommands.handlerError() -- command handler")
+        .exception(toExceptionLog(error), "managedCommands.handlerError() -- command handler")
         .catch(() => {})
       // TODO: we should figure out what to tell the user, maybe if we have some telemetry we can produce an error report id here?
       await context.reply(`An error occurred: ${String(error)}`).catch(() => {})
@@ -91,12 +93,6 @@ export const commands = new ManagedCommands<Role, Context, TelemetryContextFlavo
       context.point.intField("duration", (await conversation.now()) - context.stackTimes.managedCommands)
       modules.get("influx").writePoint(context.point)
     },
-    overrideGroupAdminCheck: async (userId, groupId, ctx) => {
-      const { status: groupRole } = await ctx.getChatMember(userId)
-      if (groupRole === "administrator" || groupRole === "creator") return true
-      const isDbAdmin = await api.tg.permissions.checkGroup.query({ userId, groupId })
-      return isDbAdmin
-    },
     commandMiddlewareStart: async ({ context, command }) => {
       context.stackTimes = { managedCommands: Date.now() }
       context.point.tag("command", ManagedCommands.commandID(command)).tag("chat_type", context.chat.type)
@@ -106,11 +102,7 @@ export const commands = new ManagedCommands<Role, Context, TelemetryContextFlavo
       context.point.intField("managed_commands_duration", Date.now() - context.stackTimes.managedCommands)
     },
   },
-  getUserRoles: async (userId) => {
-    // TODO: cache this to avoid hitting the db on every command
-    const { roles } = await api.tg.permissions.getRoles.query({ userId })
-    return roles || []
-  },
+  authorize: authorizeCommand,
 })
   .createCommand({
     trigger: "ping",
@@ -141,4 +133,4 @@ export const commands = new ManagedCommands<Role, Context, TelemetryContextFlavo
       )
     },
   })
-  .withCollection(linkAdminDashboard, report, search, management, moderation, pin, invite)
+  .withCollection(report, search, management, moderation, pin, invite)

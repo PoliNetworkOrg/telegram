@@ -1,5 +1,9 @@
 import type { Chat, Message, User } from "grammy/types"
+import type { AuditBasis } from "@/modules/audit"
 import type { Duration } from "@/utils/duration"
+
+/** Who performs an action and why they may: the audit `basis` (RFC v3 §10.2). */
+export type Moderator = { user: User; basis: AuditBasis }
 
 export type PreDeleteResult = {
   count: number
@@ -9,6 +13,7 @@ export type PreDeleteResult = {
 
 export type ModerationAction = {
   from: User
+  basis: AuditBasis
   target: User
   chat: Chat
   preDeleteRes?: PreDeleteResult | null
@@ -36,5 +41,18 @@ export type ModerationAction = {
     }
 )
 
-export type ModerationErrorCode = "CANNOT_MOD_YOURSELF" | "CANNOT_MOD_BOT" | "CANNOT_MOD_GROUPADMIN" | "PERFORM_ERROR"
-export type ModerationError = { code: ModerationErrorCode; fmtError: string; strError: string }
+export type ModerationOutcome = {
+  /** Whether Telegram confirmed deleting the messages passed with the action, or at least some of them. */
+  messagesDeleted: boolean
+}
+
+export type DeleteMessagesError = "DELETE_ERROR" | "NOT_FOUND" | "TOO_OLD"
+
+export type ModerationErrorCode =
+  | "CANNOT_MOD_YOURSELF"
+  | "CANNOT_MOD_BOT"
+  | "CANNOT_MOD_GROUPADMIN"
+  /** A stronger action is in force on the target, and this one would have replaced it. */
+  | "ALREADY_BANNED"
+  | "PERFORM_ERROR"
+export type ModerationError = ModerationOutcome & { code: ModerationErrorCode; fmtError: string; strError: string }
