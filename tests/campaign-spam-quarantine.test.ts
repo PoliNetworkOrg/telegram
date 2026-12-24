@@ -38,6 +38,7 @@ const { calls, moderationItems, mutations, storedMessage, tgLogger } = vi.hoiste
       openReview: vi.fn(async (): Promise<CampaignOpenReview | null> => null),
       markCurrentReview: track("markCurrentReview", undefined),
       updateOpenReview: vi.fn(async (_chatId: number, _review: CampaignOpenReview) => {}),
+      openReviewWithoutCard: vi.fn(async () => {}),
       releasedAt: vi.fn(async () => null),
       recordConfirmed: vi.fn(async () => {}),
       recordDeniedActor: vi.fn(async () => {}),

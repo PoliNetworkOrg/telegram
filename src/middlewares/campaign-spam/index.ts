@@ -104,13 +104,18 @@ const HOLD_STRICTNESS: Record<CampaignPendingState, number> = {
   review: 2,
 }
 
-/** Whether the account already rose above Low by sending something suspicious: a text-only hold would loosen its mute. */
+/**
+ * Whether the account already rose above Low by sending something suspicious: a text-only hold would loosen its mute.
+ * Without any card the join still needs its own, or nobody could decide on the account.
+ */
 async function hasOutgrownLow(
   mutations: CampaignActorMutations,
   chatId: number,
   state: CampaignPendingState
 ): Promise<boolean> {
-  return state === "supervised" && hasMessageAttempts(await mutations.openReview(chatId))
+  if (state !== "supervised") return false
+  const review = await mutations.openReview(chatId)
+  return hasMessageAttempts(review) && review.cardMessageId !== null
 }
 
 type MessageContext<C extends Context> = Filter<
@@ -392,7 +397,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       ...previous,
       cardMessageId,
     })
-    if (previous) await modules.get("tgLogger").supersedeActionRequired(previous.cardMessageId, cardMessageId)
+    if (previous?.cardMessageId)
+      await modules.get("tgLogger").supersedeActionRequired(previous.cardMessageId, cardMessageId)
     return true
   }
 
@@ -589,15 +595,9 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         // Without a card the copy is the only trace of a deleted message.
         if (evidenceId !== null && !result.value.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
         // The mute is in force even without its card: a milder message must not replace it with a shorter one.
-        if (previous)
-          await mutations.updateOpenReview(ctx.chatId, {
-            ...previous,
-            attempts,
-            firstAttemptAt,
-            suspicion,
-            mutedAt,
-            isCardMissing: true,
-          })
+        const attempt = { attempts, firstAttemptAt, suspicion, mutedAt }
+        if (previous) await mutations.updateOpenReview(ctx.chatId, { ...previous, ...attempt, isCardMissing: true })
+        else await mutations.openReviewWithoutCard(ctx.chatId, attempt)
         return
       }
       // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
@@ -608,7 +608,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         suspicion,
         mutedAt,
       })
-      if (previous) await tgLogger.supersedeActionRequired(previous.cardMessageId, cardMessageId)
+      if (previous?.cardMessageId) await tgLogger.supersedeActionRequired(previous.cardMessageId, cardMessageId)
     })
   }
 
@@ -627,6 +627,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         campaignActorFromUser(ctx.from),
         async (mutations) => {
           const releasedAt = await mutations.releasedAt()
+          // Telegram's times have no finer order than the second: in the second of the release, the account gets the
+          // benefit of the doubt. The message is deleted anyway, and the next one is enforced.
           if (releasedAt === null || writtenAt(ctx.msg) > releasedAt) return action(mutations)
           logger.info(
             { actorId: ctx.from.id, chatId: ctx.chatId, operation },
@@ -647,7 +649,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
   private async deleteKeepingCopy(ctx: MessageContext<C>, reason: string): Promise<void> {
     const tgLogger = modules.get("tgLogger")
     if ((await tgLogger.preserveEvidence(ctx.msg)) === null)
-      await tgLogger.logUnforwardedEvidence(ctx.msg, reason, getText(ctx.msg).text)
+      await tgLogger.logUnforwardedEvidence(ctx.msg, reason, campaignMessageInput(ctx.msg).text)
     await this.deleteMessage(ctx, reason)
   }
 
@@ -779,26 +781,29 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
     const exempt = await this.isJoinExempt(newMember.user.id)
     if (exempt === null || exempt) return
-
-    const joinReputation = await this.reputation.inspectJoin(campaignActorFromUser(newMember.user)).catch((error) => {
-      reportDependencyError(error, "direct-join profile inspection")
-      return null
-    })
-    const reviewReason = joinReputation ? classifyCampaignJoin(joinReputation).reviewReason : undefined
-    const review = reviewReason
-      ? createCampaignSpamReview({
-          source: "member_join",
-          target: newMember.user,
-          chat: ctx.chat,
-          reasons: [reviewReason],
-        })
-      : undefined
-    const pendingState = pendingStateFor(review)
+    const { chat } = ctx
 
     try {
       await this.reputation.runActorOperation(
         campaignActorFromUser(newMember.user),
         async (mutations) => {
+          // Read after the wait: the decision in progress may have released or confirmed the account.
+          const joinReputation = await this.reputation
+            .inspectJoin(campaignActorFromUser(newMember.user))
+            .catch((error) => {
+              reportDependencyError(error, "direct-join profile inspection")
+              return null
+            })
+          const reviewReason = joinReputation ? classifyCampaignJoin(joinReputation).reviewReason : undefined
+          const review = reviewReason
+            ? createCampaignSpamReview({
+                source: "member_join",
+                target: newMember.user,
+                chat,
+                reasons: [reviewReason],
+              })
+            : undefined
+          const pendingState = pendingStateFor(review)
           const admission = await this.inspectAdmission(mutations, ctx.chat.id, newMember.user.id, pendingState)
           const { earlierHold, state } = admission
           if (earlierHold) {

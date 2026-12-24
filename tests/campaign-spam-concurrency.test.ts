@@ -1,6 +1,6 @@
 import { sequentialize } from "@grammyjs/runner"
 import { Bot } from "grammy"
-import type { ChatPermissions, Update, User } from "grammy/types"
+import type { ChatPermissions, Contact, Update, User } from "grammy/types"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { NewItem } from "@/modules/moderation-items"
 import type { Context } from "@/utils/types"
@@ -155,6 +155,8 @@ function start(updates: "in line" | "overlapping" = "in line") {
   return {
     send: (text: string, chatId = A, from = user) =>
       receive({ message: { message_id: nextId + 1, date: now(), chat: chat(chatId), from, text } }),
+    sendContact: (contact: Contact) =>
+      receive({ message: { message_id: nextId + 1, date: now(), chat: chat(A), from: user, contact } }),
     /** Someone else adds the account, so this update does not wait for those the account sends. */
     join: (chatId: number) =>
       receive({
@@ -322,6 +324,40 @@ describe("a message sent together with a quarantined one", () => {
     expect(await openReview()).toMatchObject({ cardMessageId: 71, attempts: 1 })
   })
 
+  it("counts as an attempt after the mute ended, even if the first card could not be delivered", async () => {
+    const { send } = start()
+    mocks.tgLogger.actionRequired.mockResolvedValueOnce(null)
+    await settle([send(WORSE)])
+    expect(await openReview()).toMatchObject({ cardMessageId: null, attempts: 1, suspicion: "high" })
+    await vi.advanceTimersByTimeAsync(7 * HOUR * 1000)
+    startedAt = now()
+    await settle([send(SPAM)])
+
+    expect(mutes().at(-1)).toEqual([A, 48 * HOUR])
+    expect(cards()[1]).toContain("Attempt 2")
+    expect(cards()[1]).toContain("High suspicion")
+    expect(await openReview()).toMatchObject({ cardMessageId: 71, attempts: 2 })
+    expect(mocks.tgLogger.supersedeActionRequired).not.toHaveBeenCalled()
+  })
+
+  it("does not leave a later join without a card when its own could not be delivered", async () => {
+    const { send, join } = start()
+    mocks.tgLogger.actionRequired.mockResolvedValueOnce(null)
+    await settle([send(SPAM)])
+    vi.spyOn(reputation, "inspectJoin").mockResolvedValue({
+      deniedUser: false,
+      confirmedProfile: false,
+      profileAuthors: 1,
+      riskyProfile: false,
+    })
+    await settle([join(A)])
+
+    expect(cards()).toHaveLength(2)
+    expect(await reputation.pendingState(A, user.id)).toBe("supervised")
+    expect(await openReview()).toMatchObject({ cardMessageId: 71, attempts: 1 })
+    expect(mocks.tgLogger.supersedeActionRequired).not.toHaveBeenCalled()
+  })
+
   it("is not confused with one sent after the mute ended", async () => {
     const { send } = start()
     await settle([send(SPAM), send(SPAM)])
@@ -395,6 +431,22 @@ describe("a failure of Redis", () => {
     expect(deleted()).toEqual([message.id])
     expect(copied()).toEqual([message.id])
     expect(status()).toBe("member")
+  })
+})
+
+describe("a contact that cannot be forwarded", () => {
+  it("leaves its name and number in the topic when it gets no card", async () => {
+    mocks.tgLogger.preserveEvidence.mockResolvedValueOnce(null)
+    vi.spyOn(redis, "set").mockRejectedValue(new Error("Redis unavailable"))
+    const message = start().sendContact({ first_name: SPAM, last_name: "Wang", phone_number: "+39123" })
+    await settle([message])
+
+    expect(mocks.tgLogger.logUnforwardedEvidence).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message_id: message.id }),
+      expect.stringContaining("Campaign spam"),
+      `${SPAM} Wang +39123`
+    )
+    expect(deleted()).toEqual([message.id])
   })
 })
 
@@ -585,5 +637,34 @@ describe("a message waiting for a moderator's decision", () => {
     expect(copied()).toEqual([message.id])
     expect(mutes()).toEqual([])
     expect(cards()).toEqual([])
+  })
+})
+
+describe("a direct join waiting for a moderator's decision", () => {
+  it("is not held for the denial that a release removed", async () => {
+    await reputation.recordDeniedUser(user.id)
+    const release = reputation.releaseConfirmedIfCurrent(actor, Date.now() + 1, undefined, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      return true
+    })
+    await settle([start().join(A)])
+
+    await expect(release).resolves.toBe("released")
+    expect(status()).toBe("member")
+    expect(await reputation.pendingState(A, user.id)).toBe("unrestricted")
+    expect(cards()).toEqual([])
+  })
+
+  it("is held when the account was confirmed in the meantime", async () => {
+    const confirmation = reputation.runActorOperation(actor, async (mutations) => {
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      await mutations.recordDeniedActor()
+    })
+    await settle([start().join(A)])
+    await confirmation
+
+    expect(status()).toBe("restricted")
+    expect(await reputation.pendingState(A, user.id)).toBe("review")
+    expect(cards()).toHaveLength(1)
   })
 })

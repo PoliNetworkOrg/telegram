@@ -164,7 +164,8 @@ export type CampaignBanAllClaim =
 
 /** The undecided review of one account in one chat, used to group its repeated attempts. */
 export type CampaignOpenReview = {
-  cardMessageId: number
+  /** Null when no card was ever delivered, so that nobody can decide on the review yet. */
+  cardMessageId: number | null
   /** Suspicious messages so far: zero while the review is only about the join. */
   attempts: number
   firstAttemptAt: number
@@ -172,7 +173,7 @@ export type CampaignOpenReview = {
   suspicion?: CampaignMessageSuspicion
   /** When the mute of the last attempt was in force; absent for joins and on reviews opened by older versions. */
   mutedAt?: number
-  /** Whether the card of the last attempt could not be delivered, so that `cardMessageId` is an earlier one. */
+  /** Whether the card of the last attempt could not be delivered, so that `cardMessageId` is an earlier one or null. */
   isCardMissing?: boolean
 }
 
@@ -188,7 +189,8 @@ export type CampaignPendingState = "unrestricted" | "first_post" | "review" | "s
 
 function serializeOpenReview(review: CampaignOpenReview): string {
   const { cardMessageId, attempts, firstAttemptAt, suspicion, mutedAt, isCardMissing } = review
-  return [cardMessageId, attempts, firstAttemptAt, suspicion ?? "", mutedAt ?? "", isCardMissing ? 1 : ""].join(":")
+  const card = cardMessageId ?? 0 // which older versions read as no open review
+  return [card, attempts, firstAttemptAt, suspicion ?? "", mutedAt ?? "", isCardMissing ? 1 : ""].join(":")
 }
 
 export class CampaignActorOperationBusyError extends Error {
@@ -234,6 +236,8 @@ export type CampaignActorMutations = {
   /** Makes a review the only decidable one, together with the attempts it groups when it has any. */
   markCurrentReview(chatId: number, reviewId: string, openReview?: CampaignOpenReview): Promise<void>
   openReview(chatId: number): Promise<CampaignOpenReview | null>
+  /** Keeps the attempts of a review whose first card could not be delivered, without making any card decidable. */
+  openReviewWithoutCard(chatId: number, openReview: Omit<CampaignOpenReview, "cardMessageId">): Promise<void>
   /** When a moderator released the account, unless it was confirmed since. Releases of older versions give 1. */
   releasedAt(): Promise<number | null>
   recordConfirmed(signals: CampaignConfirmationSignals): Promise<void>
@@ -650,6 +654,14 @@ export class CampaignReputation {
           await assertOwned()
           return this.openReviewUnlocked(chatId, actor.id)
         },
+        openReviewWithoutCard: async (chatId, openReview) => {
+          await assertOwned()
+          await this.client.set(
+            this.openReviewKey(chatId, actor.id),
+            serializeOpenReview({ ...openReview, cardMessageId: null, isCardMissing: true }),
+            { EX: CAMPAIGN_REVIEW_RETENTION_SECONDS }
+          )
+        },
         releasedAt: async () => {
           await assertOwned()
           const releasedAt = await this.client.get(this.userKey("user-allow", actor.id))
@@ -880,9 +892,10 @@ export class CampaignReputation {
     if (stored === null) return null
     const [suspicion, mutedAt, isCardMissing] = stored.split(":").slice(3)
     const [cardMessageId, attempts, firstAttemptAt] = stored.split(":").map(Number)
-    if (!cardMessageId || attempts === undefined || Number.isNaN(attempts) || !firstAttemptAt) return null
+    if (attempts === undefined || Number.isNaN(attempts) || !firstAttemptAt) return null
+    if (!cardMessageId && !isCardMissing) return null
     return {
-      cardMessageId,
+      cardMessageId: cardMessageId || null,
       attempts,
       firstAttemptAt,
       ...(suspicion === "high" || suspicion === "medium" ? { suspicion } : {}),
