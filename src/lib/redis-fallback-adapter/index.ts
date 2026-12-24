@@ -107,12 +107,20 @@ export class RedisFallbackAdapter<
    * connection is re-established.
    */
   private async flushMemoryCache() {
-    // write all memoryCache entries to redis
-    await Promise.all(this.memoryCache.entries().map(([key, value]) => this._write(key, value)))
-    this.memoryCache.clear()
-    // delete all keys that were marked for deletion while redis was down
-    await Promise.all(this.deletions.values().map((k) => this._delete(k)))
-    this.deletions.clear()
+    // Everything is sent now, ahead of any later command, and forgotten only once Redis has it: the connection can drop
+    // again meanwhile, and what is left waits for the next one.
+    const results = await Promise.allSettled([
+      ...Array.from(this.memoryCache, async ([key, value]) => {
+        await this._write(key, value)
+        if (this.memoryCache.get(key) === value) this.memoryCache.delete(key)
+      }),
+      ...Array.from(this.deletions, async (key) => {
+        await this._delete(key)
+        this.deletions.delete(key)
+      }),
+    ])
+    const failure = results.find((result) => result.status === "rejected")
+    if (failure) this.logger.error({ err: failure.reason }, `[STORAGE_ADAPTER(${this.prefix})] sync incomplete`)
   }
 
   /**
@@ -147,22 +155,30 @@ export class RedisFallbackAdapter<
   }
 
   async write(key: string, value: T): Promise<void> {
-    if (this.ready()) {
-      await this._write(key, value)
-    } else {
-      this.memoryCache.set(key, value)
-      // Written again after a deletion: the reconnection must not delete it
-      this.deletions.delete(key)
-    }
+    if (this.ready() && (await this.applied(key, () => this._write(key, value)))) return
+    this.memoryCache.set(key, value)
+    // Written again after a deletion: the reconnection must not delete it
+    this.deletions.delete(key)
   }
 
   async delete(key: string): Promise<void> {
-    if (this.ready()) {
-      await this._delete(key)
-    } else {
-      // Queued even when found in memory: Redis may hold an older value of the key
-      this.memoryCache.delete(key)
-      this.deletions.add(key)
+    if (this.ready() && (await this.applied(key, () => this._delete(key)))) return
+    // Queued even when found in memory: Redis may hold an older value of the key
+    this.memoryCache.delete(key)
+    this.deletions.add(key)
+  }
+
+  /** Runs a change on Redis. Returns false when the connection drops before the answer. */
+  private async applied(key: string, change: () => Promise<void>): Promise<boolean> {
+    // Older than this change, if a sync left them behind
+    this.memoryCache.delete(key)
+    this.deletions.delete(key)
+    try {
+      await change()
+      return true
+    } catch (error) {
+      if (this.ready()) throw error
+      return false
     }
   }
 
