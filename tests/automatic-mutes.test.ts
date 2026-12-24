@@ -28,6 +28,7 @@ const telegram = vi.hoisted(() => {
   return {
     statuses,
     getChatMember: vi.fn(),
+    getChat: vi.fn(),
     restrictChatMember: vi.fn(
       async (chatId: number, _userId: number, permissions: ChatPermissions, other?: { until_date?: number }) => {
         await new Promise((resolve) => setTimeout(resolve, 1))
@@ -53,12 +54,15 @@ const mocks = vi.hoisted(() => ({
   pendingState: vi.fn(async (): Promise<CampaignPendingState | null> => null),
   openReview: vi.fn(async (): Promise<CampaignOpenReview | null> => null),
   actionRequired: vi.fn(async (_card: { text: string }) => 71),
+  discardEvidence: vi.fn(async () => {}),
 }))
 
 vi.mock("@/env", () => ({ env: { BOT_TOKEN: "test-token-for-campaign-fingerprints-123456" } }))
 vi.mock("@/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
 vi.mock("@/backend", () => ({ serviceBackend: backend, backendFor: () => backend }))
-vi.mock("@/redis", () => ({ redis: { rPush: async () => 3, expire: vi.fn(), lRange: mocks.lRange } }))
+vi.mock("@/redis", () => ({
+  redis: { eval: async () => 3, rPush: async () => 3, expire: vi.fn(), lRange: mocks.lRange },
+}))
 vi.mock("@/modules", () => ({
   modules: {
     get: () => ({
@@ -97,6 +101,7 @@ vi.mock("@/middlewares/campaign-spam/service", async () => {
 })
 
 import ssdeep from "ssdeep.js"
+import { logger } from "@/logger"
 import { AutoModerationStack } from "@/middlewares/auto-moderation-stack"
 import { CampaignSpamGuard } from "@/middlewares/campaign-spam"
 import { checkUsername } from "@/middlewares/check-username"
@@ -115,7 +120,19 @@ const target: User = { id: 42, is_bot: false, first_name: "Member" }
 const permissions = (allowed: boolean) => Object.fromEntries(SEND_PERMISSIONS.map((name) => [name, allowed]))
 const muted = (until_date: number): Status => ({ status: "restricted", ...permissions(false), until_date })
 const textOnly = (until_date: number): Status => ({ ...muted(until_date), can_send_messages: true })
+const noPolls = (until_date: number): Status => ({ ...muted(until_date), ...permissions(true), can_send_polls: false })
+const photosOnly = (until_date: number): Status => ({ ...muted(until_date), can_send_photos: true })
 const inForce = (chatId = chat.id) => telegram.statuses.get(chatId)
+
+type Permission = (typeof SEND_PERMISSIONS)[number]
+/** Denies these permissions to everyone in the group. */
+const denyToAll = (...denied: Permission[]) =>
+  telegram.getChat.mockResolvedValue({
+    permissions: { ...permissions(true), ...Object.fromEntries(denied.map((name) => [name, false])) },
+  })
+/** Denies everything but these permissions to everyone in the group. */
+const allowToAll = (...allowed: Permission[]) =>
+  denyToAll(...SEND_PERMISSIONS.filter((name) => !allowed.includes(name)))
 
 function context(text: string, from: User) {
   const entities = text.startsWith("https://") ? [{ type: "url" as const, offset: 0, length: text.length }] : []
@@ -184,6 +201,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   telegram.statuses.clear()
   telegram.getChatMember.mockImplementation(read)
+  denyToAll()
   mocks.pendingState.mockResolvedValue(null)
   mocks.openReview.mockResolvedValue(null)
 })
@@ -221,14 +239,49 @@ describe.each(AUTOMATIC_MUTES)("automatic mute: $name", ({ name, seconds, send }
     expect(mocks.record).not.toHaveBeenCalled()
   })
 
-  it("mutes when the restriction cannot be read", async () => {
-    telegram.statuses.set(chat.id, muted(now() + 40))
-    telegram.getChatMember.mockImplementation(unreadable)
+  it.each([
+    { inForceNow: "nothing", status: (): Status => ({ status: "member" }) },
+    { inForceNow: "a longer mute", status: () => muted(now() + 7 * DAY) },
+    { inForceNow: "a ban", status: (): Status => ({ status: "kicked", until_date: 0 }) },
+  ])("changes nothing when the restriction cannot be read, and still deletes the message ($inForceNow)", async ({
+    status,
+  }) => {
+    const before = status()
+    telegram.statuses.set(chat.id, before)
+    telegram.getChatMember.mockImplementation(async (chatId) => (chatId === chat.id ? unreadable() : read(chatId)))
     // The campaign guard checks nothing when it cannot tell who the author is.
     if (name === "campaign spam") telegram.getChatMember.mockImplementationOnce(read)
     await send()
-    expectMutedFor(seconds)
+
+    expect(inForce()).toEqual(before)
     expect(deleted()).toBe(seconds === 5 * MINUTE ? 2 : 1)
+    expect(mocks.record).not.toHaveBeenCalled()
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ error: expect.any(HttpError), chatId: chat.id }),
+      expect.stringMatching(/mute not applied|cannot restrict/)
+    )
+    for (const [, notice] of mocks.ephemeral.mock.calls) expect(String(notice)).not.toMatch(/already muted|try again/i)
+  })
+
+  it("keeps a ban set while the message was being handled, even if it cannot be read", async () => {
+    const ban: Status = { status: "kicked", until_date: 0 }
+    telegram.getChatMember.mockImplementation(async (chatId: number) => {
+      if (name !== "missing username" && deleted() === 0) return read(chatId)
+      telegram.statuses.set(chat.id, ban)
+      return unreadable()
+    })
+    await send()
+    expect(inForce()).toEqual(ban)
+    expect(telegram.restrictChatMember).not.toHaveBeenCalled()
+  })
+
+  it("does not count what the group denies to everyone as a limit", async () => {
+    denyToAll("can_send_polls")
+    // What an unmute by a client that saves the group's own limits leaves.
+    telegram.statuses.set(chat.id, noPolls(0))
+    await send()
+    expectMutedFor(seconds)
+    expect(mocks.moderationAction.mock.calls.flatMap(([action]) => action.kept)).toEqual([])
   })
 })
 
@@ -240,23 +293,65 @@ describe("a longer limit that lets the account write text", () => {
       expect(inForce()).toEqual(textOnly(until))
     }
   })
+
+  it.each([USERNAME, LINK, MULTICHAT])("stays when it takes away more than the group does: $name", async ({ send }) => {
+    denyToAll("can_send_polls")
+    telegram.statuses.set(chat.id, textOnly(0))
+    await send()
+    expect(inForce()).toEqual(textOnly(0))
+  })
+
+  it("counts every missing permission when those of the group cannot be read", async () => {
+    telegram.getChat.mockImplementation(unreadable)
+    telegram.statuses.set(chat.id, noPolls(0))
+    await USERNAME.send()
+    expect(inForce()).toEqual(noPolls(0))
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ chatId: chat.id }),
+      expect.stringContaining("cannot read what a group denies to everyone")
+    )
+  })
+
+  it("is compared with what the group denies at that moment", async () => {
+    telegram.statuses.set(chat.id, noPolls(0))
+    await USERNAME.send()
+    expect(inForce()).toEqual(noPolls(0))
+    denyToAll("can_send_polls")
+    await USERNAME.send()
+    expectMutedFor(USERNAME.seconds)
+  })
+
+  it("is a mute when nothing that the group allows is left", async () => {
+    allowToAll("can_send_messages")
+    const until = now() + DAY
+    telegram.statuses.set(chat.id, photosOnly(until))
+    await LINK.send()
+    expect(inForce()).toEqual(photosOnly(until))
+    expect(mocks.moderationAction.mock.calls[0]?.[0].kept).toMatchObject([{ kind: "mute" }])
+  })
+
+  it("asks for the permissions of the group only when they matter", async () => {
+    for (const status of [undefined, muted(0), { status: "kicked" }, { ...muted(0), ...permissions(true) }]) {
+      telegram.statuses.clear()
+      if (status) telegram.statuses.set(chat.id, status)
+      await USERNAME.send()
+    }
+    expect(telegram.getChat).not.toHaveBeenCalled()
+    telegram.statuses.set(chat.id, textOnly(0))
+    await USERNAME.send()
+    expect(telegram.getChat).toHaveBeenCalledOnce()
+  })
 })
 
 describe("a campaign mute over a limit that lets the account write text", () => {
   const REVIEW_DAYS = 365
-  const mediaOnly = (until_date: number): Status => ({ ...muted(until_date), can_send_photos: true })
-  const noPolls = (until_date: number): Status => ({
-    ...muted(until_date),
-    ...permissions(true),
-    can_send_polls: false,
-  })
   const card = () => mocks.actionRequired.mock.calls.at(-1)?.[0].text
   const review = () => mocks.openItem.mock.calls.at(-1)?.[0].review
 
   it.each([
     { limit: "text only", status: textOnly },
     { limit: "no polls", status: noPolls },
-    { limit: "photos only", status: mediaOnly },
+    { limit: "photos only", status: photosOnly },
   ])("lasts until the end of a longer one and reports it ($limit)", async ({ status }) => {
     const until = now() + 7 * DAY
     telegram.statuses.set(chat.id, status(until))
@@ -318,6 +413,25 @@ describe("a campaign mute over a limit that lets the account write text", () => 
     expectMutedFor(days * DAY)
   })
 
+  it.each([
+    { allows: "everything but polls", group: () => denyToAll("can_send_polls") },
+    { allows: "only text", group: () => allowToAll("can_send_messages") },
+    { allows: "only photos", group: () => allowToAll("can_send_photos") },
+  ])("follows the level over the guard's own hold in a group that allows $allows", async ({ group }) => {
+    group()
+    mocks.pendingState.mockResolvedValue("supervised")
+    telegram.statuses.set(chat.id, textOnly(now() + 100 * DAY))
+    await CAMPAIGN.send()
+    expectMutedFor(6 * 60 * MINUTE)
+  })
+
+  it("lasts until the end of a limit that takes away more than the group does", async () => {
+    denyToAll("can_send_polls")
+    telegram.statuses.set(chat.id, textOnly(now() + 100 * DAY))
+    await CAMPAIGN.send()
+    expectMutedFor(100 * DAY)
+  })
+
   it("stays within what Telegram accepts for the longest temporary limit", async () => {
     const until = now() + 366 * DAY - 1
     telegram.statuses.set(chat.id, textOnly(until))
@@ -350,6 +464,13 @@ describe("a campaign mute over a limit that lets the account write text", () => 
 describe("what is reported when a restriction stays", () => {
   const until = now() + 7 * DAY
   const kept = { chatId: chat.id, kind: "mute", until: new Date(until * 1000) }
+
+  /** Someone restricts the account after the bot started handling its message. */
+  const setWhileHandling = (status: Status) =>
+    telegram.getChatMember.mockImplementation(async (chatId: number) => {
+      if (telegram.deleteMessages.mock.calls.length > 0) telegram.statuses.set(chat.id, status)
+      return read(chatId)
+    })
 
   it("tells the log and leaves no new mute in the audit", async () => {
     telegram.statuses.set(chat.id, muted(until))
@@ -386,21 +507,62 @@ describe("what is reported when a restriction stays", () => {
     expect(notice()).toContain("You were already muted in this group until")
     expect(notice()).not.toContain(wait)
 
-    telegram.statuses.set(chat.id, textOnly(until))
-    await send()
-    expect(notice()).not.toContain("already muted")
-    expect(notice()).not.toContain(wait)
+    for (const limit of [textOnly(until), photosOnly(until)]) {
+      telegram.statuses.set(chat.id, limit)
+      await send()
+      expect(notice()).not.toContain("already muted")
+      expect(notice()).not.toContain(wait)
+      expect(notice()).not.toContain("undefined")
+    }
+  })
+
+  it("does not call a limit a mute while the account can still send something", async () => {
+    telegram.statuses.set(chat.id, photosOnly(until))
+    await LINK.send()
+    expect(mocks.moderationAction.mock.calls[0]?.[0].kept).toMatchObject([{ kind: "limit" }])
+  })
+
+  it("mutes where it can when the restriction in one chat of a multichat check cannot be read", async () => {
+    const ban: Status = { status: "kicked", until_date: 0 }
+    telegram.statuses.set(chat.id, ban)
+    telegram.getChatMember.mockImplementation(async (chatId) => (chatId === chat.id ? unreadable() : read(chatId)))
+    await MULTICHAT.send()
+    expect(inForce()).toEqual(ban)
+    expectMutedFor(MULTICHAT.seconds, inForce(OTHER_CHAT))
+    expect(logger.error).toHaveBeenCalledOnce()
+    expect(mocks.ephemeral).not.toHaveBeenCalled()
+  })
+
+  it("keeps the copy of a suspicious message when the restriction cannot be read, without a card", async () => {
+    telegram.getChatMember.mockImplementationOnce(read).mockImplementation(unreadable)
+    await CAMPAIGN.send()
+    expect(deleted()).toBe(1)
+    expect(mocks.discardEvidence).not.toHaveBeenCalled()
+    expect(mocks.actionRequired).not.toHaveBeenCalled()
+    expect(logger.error).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ actorId: target.id, chatId: chat.id }),
+      "[CampaignSpam] Quarantine failed"
+    )
   })
 
   it("shows on the review the end of a mute set while the message was being handled", async () => {
-    // The guard reads the restriction before the mute, which finds a longer one.
-    telegram.getChatMember.mockImplementation(async (chatId: number) => {
-      if (telegram.deleteMessages.mock.calls.length > 0) telegram.statuses.set(chat.id, muted(until))
-      return read(chatId)
-    })
+    setWhileHandling(muted(until))
     await CAMPAIGN.send()
     expect(inForce()).toEqual(muted(until))
     expect(mocks.openItem.mock.calls[0]?.[0].review?.mutedUntil).toEqual(kept.until)
+  })
+
+  it.each([
+    { limit: "text only", status: textOnly },
+    { limit: "no polls", status: noPolls },
+  ])("mutes until the end of a longer limit set while the message was being handled ($limit)", async ({ status }) => {
+    setWhileHandling(status(until))
+    await CAMPAIGN.send()
+    expect(inForce()).toMatchObject({ can_send_messages: false, can_send_photos: false, until_date: until })
+    expect(mocks.actionRequired.mock.calls[0]?.[0].text).toContain(`the account is muted until ${fmtDate(kept.until)}`)
+    expect(mocks.openItem.mock.calls[0]?.[0].review?.mutedUntil).toEqual(kept.until)
+    expect(mocks.record).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ until: kept.until }))
+    expect(mocks.moderationAction.mock.calls[0]?.[0]).toMatchObject({ kept: [], duration: { timestamp_s: until } })
   })
 })
 
@@ -417,15 +579,6 @@ describe("Telegram calls and timing", () => {
     // The trust check, the check on the target, and the one before the mute.
     expect(telegram.getChatMember).toHaveBeenCalledTimes(3)
     expect(telegram.restrictChatMember).toHaveBeenCalledOnce()
-  })
-
-  it("goes by the status read earlier for the same action when it cannot be read again", async () => {
-    telegram.statuses.set(chat.id, muted(0))
-    telegram.getChatMember.mockImplementation(async (chatId: number) =>
-      telegram.deleteMessages.mock.calls.length > 0 ? unreadable() : read(chatId)
-    )
-    await LINK.send()
-    expect(inForce()).toEqual(muted(0))
   })
 
   it("never lets a short mute reach Telegram too late, which would make it permanent", async () => {

@@ -8,7 +8,7 @@ import { modules } from "@/modules"
 import { automaticModerator, Moderation } from "@/modules/moderation"
 import { measureForkDuration, type TelemetryContextFlavor, TrackedMiddleware } from "@/modules/telemetry"
 import { stripChatId } from "@/utils/chat"
-import { type Duration, duration } from "@/utils/duration"
+import { duration } from "@/utils/duration"
 import { getText } from "@/utils/messages"
 import { throttle } from "@/utils/throttle"
 import type { Context } from "@/utils/types"
@@ -30,15 +30,7 @@ import {
   isLearnableCampaignSignature,
 } from "./classifier"
 import { countEmoji } from "./disguise"
-import {
-  applyHold,
-  type HoldOutcome,
-  isTextOnlyHold,
-  liftFirstPostHold,
-  muteEnd,
-  restrictedUntil,
-  undoHold,
-} from "./member-hold"
+import { applyHold, type HoldOutcome, isTextOnlyHold, liftFirstPostHold, muteEnd, undoHold } from "./member-hold"
 import { campaignMessageInput } from "./message-input"
 import {
   CAMPAIGN_REVIEW_RETENTION_SECONDS,
@@ -481,23 +473,6 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     await this.enforceBanAll(ctx, signals, `Campaign spam: ${classification.reasons.join(", ")}`)
   }
 
-  /** The mute for a quarantined message, extended to the end of a longer restriction in force; null if it never ends. */
-  private async longestMute(
-    ctx: MessageContext<C>,
-    levelDuration: Duration,
-    state: CampaignPendingState | null
-  ): Promise<Duration | null> {
-    let end: number | null
-    try {
-      end = await restrictedUntil(ctx.api, ctx.chatId, ctx.from.id, textOnlyHoldSeconds(state))
-    } catch (error) {
-      reportDependencyError(error, "restriction lookup")
-      end = state === "review" ? Math.floor(Date.now() / 1000) + CAMPAIGN_REVIEW_RETENTION_SECONDS : null
-    }
-    if (end === null || end <= levelDuration.timestamp_s) return levelDuration
-    return Number.isFinite(end) ? duration.fromUntilDate(end) : null
-  }
-
   /** Mutes the sender, deletes the message, and asks moderators to decide on what it said. */
   private async quarantine(
     ctx: MessageContext<C>,
@@ -532,7 +507,6 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         )
 
         const state = await this.reputation.pendingState(ctx.chatId, ctx.from.id)
-        const muteDuration = await this.longestMute(ctx, levelDuration, state)
 
         // The mute below deletes the message, and a deleted message can no longer be forwarded.
         const evidenceId = await tgLogger.preserveEvidence(ctx.msg)
@@ -541,11 +515,11 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           ctx.from,
           chat,
           automaticModerator(ctx.me),
-          muteDuration,
+          levelDuration,
           [ctx.msg],
           `Campaign spam: ${reasons.join(", ")}`,
           // Only the level counts for an account that the guard itself holds text-only.
-          { replacesLimit: (limit) => isTextOnlyHold(limit, textOnlyHoldSeconds(state)) }
+          { isOwnHold: (limit) => isTextOnlyHold(limit, textOnlyHoldSeconds(state)) }
         )
         if (result.isErr()) {
           const { error } = result
@@ -557,9 +531,9 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           return
         }
 
-        // Someone may have muted the account for longer in the meantime.
+        // What was in force can make the mute last longer than its level, or stay instead of it.
         const [kept] = result.value.kept
-        const muteEnd = kept ? (kept.until ?? undefined) : muteDuration?.date
+        const muteEnd = kept ? (kept.until ?? undefined) : result.value.duration?.date
         logger.info(
           { actorId: ctx.from.id, chatId: ctx.chatId, suspicion, mutedUntil: muteEnd?.toISOString(), attempts },
           "[CampaignSpam] Message muted for review"
