@@ -245,7 +245,7 @@ describe("campaign spam classifier", () => {
     for (const text of ["ciao", "9Ooo+", "Buonasera a tutti", "你好 @some_handle", "大家好，我是交换生"]) {
       expect(isLearnable(text)).toBe(false)
     }
-    // Numbers are not part of the signature, so this one would also ban whoever writes `日入5`.
+    // Numbers are not part of the signature, so this one would also mute whoever writes `日入5`.
     expect(isLearnable("日入100")).toBe(false)
     expect(isLearnable("来收米")).toBe(false)
     expect(isLearnable("想淦演员快点联系 @some_handle")).toBe(true)

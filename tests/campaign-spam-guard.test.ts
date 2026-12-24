@@ -21,9 +21,15 @@ vi.mock("@/backend", () => {
   }
   return { serviceBackend: client, backendFor: () => client }
 })
-const { actionRequired } = vi.hoisted(() => ({ actionRequired: vi.fn<() => Promise<number | null>>(async () => 71) }))
+const { actionRequired, supersedeActionRequired } = vi.hoisted(() => ({
+  actionRequired: vi.fn<() => Promise<number | null>>(async () => 71),
+  supersedeActionRequired: vi.fn(async () => {}),
+}))
 vi.mock("@/modules", () => ({
-  modules: { get: (name: string) => (name === "tgLogger" ? { actionRequired } : { open: vi.fn(async () => {}) }) },
+  modules: {
+    get: (name: string) =>
+      name === "tgLogger" ? { actionRequired, supersedeActionRequired } : { open: vi.fn(async () => {}) },
+  },
 }))
 vi.mock("@/modules/moderation", () => ({ Moderation: {} }))
 vi.mock("@/modules/telemetry", async () => import("@/modules/telemetry/middleware"))
@@ -67,6 +73,25 @@ function joinContext() {
   return ctx
 }
 
+function memberContext(viaJoinRequest: boolean) {
+  const update: Update = {
+    update_id: 2,
+    chat_member: {
+      chat,
+      from: user,
+      date: 1,
+      old_chat_member: { status: "left", user },
+      new_chat_member: { status: "member", user },
+      via_join_request: viaJoinRequest,
+    },
+  }
+  const ctx = new GrammyContext(update, new Api("test"), bot) as TelemetryContextFlavor<Context>
+  ctx.point = new Point("test")
+  ctx.stackTimes = {}
+  vi.spyOn(ctx.api, "restrictChatMember").mockResolvedValue(true)
+  return ctx
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(campaignSpamReputation.inspectJoin).mockResolvedValue({
@@ -106,8 +131,9 @@ describe("always-active campaign join gate", () => {
       riskyProfile: false,
       ...profile,
     })
+    const markCurrentReview = vi.fn(async () => {})
     vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
-      operation({ assertOwned: vi.fn(async () => {}), markCurrentReview: vi.fn(async () => {}) } as never)
+      operation({ assertOwned: vi.fn(async () => {}), openReview: async () => null, markCurrentReview } as never)
     )
     await new CampaignSpamGuard().middleware()(ctx, async () => {})
     expect(campaignSpamReputation.markPending).toHaveBeenCalledWith(chat.id, user.id, pendingState)
@@ -117,6 +143,39 @@ describe("always-active campaign join gate", () => {
       expect.objectContaining({ can_send_messages: canWrite, can_send_photos: false }),
       expect.anything()
     )
+    // The card is remembered, so that the review of a later message can replace it.
+    expect(markCurrentReview).toHaveBeenLastCalledWith(
+      chat.id,
+      expect.any(String),
+      expect.objectContaining({ cardMessageId: 71, attempts: 0 })
+    )
+  })
+
+  it.each([
+    "join request",
+    "direct join",
+    "replayed join request",
+  ])("does not loosen the mute of a shared-name account that comes back through a %s", async (path) => {
+    const ctx = path === "join request" ? joinContext() : memberContext(path === "replayed join request")
+    vi.mocked(campaignSpamReputation.pendingState).mockResolvedValue("supervised")
+    vi.mocked(campaignSpamReputation.inspectJoin).mockResolvedValue({
+      deniedUser: false,
+      confirmedProfile: false,
+      profileAuthors: 1,
+      riskyProfile: false,
+    })
+    const markCurrentReview = vi.fn(async () => {})
+    const openReview = vi.fn(async () => ({ cardMessageId: 60, attempts: 1, firstAttemptAt: 1, suspicion: "high" }))
+    vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
+      operation({ assertOwned: vi.fn(async () => {}), openReview, markCurrentReview } as never)
+    )
+    await new CampaignSpamGuard().middleware()(ctx, async () => {})
+    await vi.waitFor(() => expect(openReview).toHaveBeenCalled())
+    await Promise.all(vi.mocked(campaignSpamReputation.runActorOperation).mock.results.map(({ value }) => value))
+
+    expect(ctx.api.restrictChatMember).not.toHaveBeenCalled()
+    expect(actionRequired).not.toHaveBeenCalled()
+    expect(markCurrentReview).not.toHaveBeenCalled()
   })
 
   it("lifts the hold when the review cannot be delivered, keeping the first-post check", async () => {
@@ -149,21 +208,7 @@ describe("always-active campaign join gate", () => {
     { state: "first_post", restrictions: 0 },
     { state: "review", restrictions: 1 },
   ] as const)("replays $state on a join-request member update", async ({ state, restrictions }) => {
-    const update: Update = {
-      update_id: 2,
-      chat_member: {
-        chat,
-        from: user,
-        date: 1,
-        old_chat_member: { status: "left", user },
-        new_chat_member: { status: "member", user },
-        via_join_request: true,
-      },
-    }
-    const ctx = new GrammyContext(update, new Api("test"), bot) as TelemetryContextFlavor<Context>
-    ctx.point = new Point("test")
-    ctx.stackTimes = {}
-    vi.spyOn(ctx.api, "restrictChatMember").mockResolvedValue(true)
+    const ctx = memberContext(true)
     vi.mocked(campaignSpamReputation.pendingState).mockResolvedValue(state)
     vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
       operation({ assertOwned: vi.fn(async () => {}) } as never)

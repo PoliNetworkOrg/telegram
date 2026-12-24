@@ -56,12 +56,17 @@ class MemoryRedis implements CampaignRedis {
     return this.strings.get(key) ?? null
   }
 
-  async set(key: string, value: string, options?: { EX?: number; NX?: boolean }): Promise<string | null> {
+  async set(
+    key: string,
+    value: string,
+    options?: { EX?: number; KEEPTTL?: boolean; NX?: boolean; XX?: boolean }
+  ): Promise<string | null> {
     this.purgeKey(key)
     if (options?.NX && this.strings.has(key)) return null
+    if (options?.XX && !this.strings.has(key)) return null
     this.strings.set(key, value)
     if (options?.EX) this.expirations.set(key, this.now() + options.EX * 1000)
-    else this.expirations.delete(key)
+    else if (!options?.KEEPTTL) this.expirations.delete(key)
     return "OK"
   }
 
@@ -456,6 +461,30 @@ describe("campaign reputation", () => {
     expect(await release()).toBe("released")
     await reputation.runActorOperation(actor, async (mutations) => {
       expect(await mutations.isCurrentReview(-1001, "review-1")).toBe(false)
+      expect(await mutations.openReview(-1001)).toBeNull()
+    })
+  })
+
+  it("updates an undecided review without extending it, replacing its card, or reopening a decided one", async () => {
+    const actor = { id: 7, firstName: "Repeated Sender" }
+    const join = { cardMessageId: 55, attempts: 0, firstAttemptAt: now }
+    const escalated = { ...join, attempts: 1, suspicion: "high" as const }
+    await reputation.runActorOperation(actor, async (mutations) => {
+      await mutations.markCurrentReview(-1001, "review-1", join)
+      expect(await mutations.openReview(-1001)).toEqual(join)
+    })
+
+    now += (CAMPAIGN_REVIEW_RETENTION_SECONDS - 60) * 1000
+    await reputation.runActorOperation(actor, async (mutations) => {
+      await mutations.updateOpenReview(-1001, escalated)
+      expect(await mutations.openReview(-1001)).toEqual(escalated)
+      expect(await mutations.isCurrentReview(-1001, "review-1")).toBe(true)
+    })
+
+    now += 61_000
+    await reputation.runActorOperation(actor, async (mutations) => {
+      expect(await mutations.openReview(-1001)).toBeNull()
+      await mutations.updateOpenReview(-1001, escalated)
       expect(await mutations.openReview(-1001)).toBeNull()
     })
   })

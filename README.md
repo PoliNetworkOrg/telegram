@@ -94,12 +94,13 @@ The card shows a suspicion level, defined in `src/middlewares/campaign-spam/susp
 | Low | Joins only: the display name matches fewer than three confirmed campaign accounts | None: text-only, every message checked | - |
 
 A repeated offence in the same chat sends a new card, with the attempt count, that replaces the previous one. The level
-of an undecided review can rise but never drops. Joins above Low stay read-only until a moderator decides. If a Low
+of an undecided review can rise but never drops. If the new card cannot be delivered, the previous one stays valid and
+the review still keeps the new level and attempt count. Joins above Low stay read-only until a moderator decides. If a Low
 account sends a suspicious message, it rises to the level of that message: the mute replaces the text-only restriction,
-which does not come back when the mute ends.
+which does not come back when the mute ends or when the account leaves and joins again.
 
 Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
-message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also ban
+message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also mute
 whoever writes `每天5`. Releasing removes learned reputation and restores permissions.
 Unrelated BanAll, unban, and unmute actions do not alter campaign reputation. Retained evidence includes hashes for
 button URLs and domains, mention targets, and inline-bot usernames. Telemetry records the classifier version, actual

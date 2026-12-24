@@ -33,8 +33,10 @@ import { countEmoji } from "./disguise"
 import { campaignMessageInput } from "./message-input"
 import {
   CAMPAIGN_REVIEW_RETENTION_SECONDS,
+  type CampaignActorMutations,
   CampaignActorOperationBusyError,
   type CampaignJoinReputation,
+  type CampaignOpenReview,
   type CampaignPendingState,
   campaignActorFromUser,
   shouldAutoReleasePendingMember,
@@ -78,6 +80,23 @@ async function applyPendingHold(api: Api, chatId: number, userId: number, state:
     until_date: Math.floor(Date.now() / 1000) + CAMPAIGN_REVIEW_RETENTION_SECONDS,
     use_independent_chat_permissions: true,
   })
+}
+
+/** Tells a review of messages from one opened by a join, which has no attempts yet. */
+function hasMessageAttempts(review: CampaignOpenReview | null): review is CampaignOpenReview {
+  return review !== null && review.attempts > 0
+}
+
+/**
+ * Whether the account already rose above Low by sending something suspicious. Joining again must then neither loosen
+ * its mute to text-only nor replace the card about its message.
+ */
+async function hasOutgrownLow(
+  mutations: CampaignActorMutations,
+  chatId: number,
+  state: CampaignPendingState
+): Promise<boolean> {
+  return state === "supervised" && hasMessageAttempts(await mutations.openReview(chatId))
 }
 
 type MessageContext<C extends Context> = Filter<
@@ -301,6 +320,32 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     }
   }
 
+  /** Sends the review of a join, remembering its card so that a later review can replace it. */
+  private async queueJoinReview(
+    ctx: C,
+    review: CampaignSpamReview,
+    matchingProfiles: number | undefined,
+    mutations: CampaignActorMutations
+  ): Promise<boolean> {
+    const joinedAt = Date.now()
+    const cardMessageId = await this.queueReview(ctx, review, { joinedAt, matchingProfiles })
+    if (cardMessageId === null) return false
+    try {
+      const previous = await mutations.openReview(review.chat.id)
+      await mutations.markCurrentReview(review.chat.id, review.reviewId, {
+        attempts: 0,
+        firstAttemptAt: joinedAt,
+        ...previous,
+        cardMessageId,
+      })
+      if (previous) await modules.get("tgLogger").supersedeActionRequired(previous.cardMessageId, cardMessageId)
+    } catch (error) {
+      // The review is already current: only its card would not be marked as replaced.
+      reportDependencyError(error, "join review recording")
+    }
+    return true
+  }
+
   /** Lifts the hold when no moderator review was delivered; the first message still gets the first-post check. */
   private async downgradeUndeliveredReview(
     ctx: C,
@@ -431,14 +476,15 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     try {
       await this.reputation.runActorOperation(campaignActorFromUser(ctx.from), async (mutations) => {
         const previous = await mutations.openReview(ctx.chatId)
+        const isRepeated = hasMessageAttempts(previous)
         const attempts = (previous?.attempts ?? 0) + 1
-        const firstAttemptAt = previous?.firstAttemptAt ?? Date.now()
+        const firstAttemptAt = isRepeated ? previous.firstAttemptAt : Date.now()
         // A milder second message must not shorten the hold of an account already rated high.
         const suspicion =
           previous?.suspicion === "high" ? "high" : messageSuspicion(reasons, reputation.slowDistinctAuthors)
         // Reviews often outlast the first mute, so an account that comes back is held longer.
         const muteDuration = duration.zod.parse(
-          campaignSpamConfig.quarantineDurations[suspicion][previous ? "repeat" : "first"]
+          campaignSpamConfig.quarantineDurations[suspicion][isRepeated ? "repeat" : "first"]
         )
 
         // The mute below deletes the message, and a deleted message can no longer be forwarded.
@@ -496,6 +542,9 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           // An earlier card, if any, stays the current one, so moderators can still decide on this account.
           // Without a card the copy is the only trace of a deleted message.
           if (evidenceId !== null && !result.value.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
+          // The mute is in force even without its card: a milder message must not replace it with a shorter one.
+          if (previous)
+            await mutations.updateOpenReview(ctx.chatId, { ...previous, attempts, firstAttemptAt, suspicion })
           return
         }
         // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
@@ -608,7 +657,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
             const existingState = await this.pendingMemberState(ctx.chat.id, newMember.user.id)
             if (existingState === null) return false
             await mutations.assertOwned()
-            await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, existingState)
+            if (!(await hasOutgrownLow(mutations, ctx.chat.id, existingState)))
+              await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, existingState)
             await mutations.assertOwned()
             return true
           }
@@ -647,8 +697,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         try {
           await mutations.assertOwned()
           await this.reputation.markPending(ctx.chat.id, newMember.user.id, pendingState)
-          await mutations.assertOwned()
-          await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, pendingState)
+          const outgrownLow = await hasOutgrownLow(mutations, ctx.chat.id, pendingState)
+          if (!outgrownLow) await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, pendingState)
           await mutations.assertOwned()
           ctx.point.tag("campaign_spam_member_join_outcome", review ? "restricted" : "unrestricted")
           logger.info(
@@ -656,10 +706,9 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
             "[CampaignSpam] Direct join recorded"
           )
 
-          if (review) {
+          if (review && !outgrownLow) {
             await mutations.markCurrentReview(ctx.chat.id, review.reviewId)
-            const evidence = { joinedAt: Date.now(), matchingProfiles: joinReputation?.profileAuthors }
-            if ((await this.queueReview(ctx, review, evidence)) === null) {
+            if (!(await this.queueJoinReview(ctx, review, joinReputation?.profileAuthors, mutations))) {
               await mutations.clearCurrentReview(ctx.chat.id, review.reviewId)
               await this.downgradeUndeliveredReview(
                 ctx,
@@ -772,19 +821,19 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           await mutations.assertOwned()
           await this.reputation.recordJoin(user.id)
           await this.reputation.markPending(ctx.chat.id, user.id, pendingState)
+          const outgrownLow = await hasOutgrownLow(mutations, ctx.chat.id, pendingState)
           await mutations.assertOwned()
           await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
           approved = true
           await mutations.assertOwned()
-          await applyPendingHold(ctx.api, ctx.chat.id, user.id, pendingState)
+          if (!outgrownLow) await applyPendingHold(ctx.api, ctx.chat.id, user.id, pendingState)
           await mutations.assertOwned()
           ctx.point.tag("campaign_spam_join_outcome", review ? "approved_restricted" : "approved")
           logger.info({ actorId: user.id, chatId: ctx.chat.id, pendingState }, "[CampaignSpam] Join approved")
 
-          if (review) {
+          if (review && !outgrownLow) {
             await mutations.markCurrentReview(ctx.chat.id, review.reviewId)
-            const evidence = { joinedAt: Date.now(), matchingProfiles: joinReputation.profileAuthors }
-            if ((await this.queueReview(ctx, review, evidence)) === null) {
+            if (!(await this.queueJoinReview(ctx, review, joinReputation.profileAuthors, mutations))) {
               await mutations.clearCurrentReview(ctx.chat.id, review.reviewId)
               await this.downgradeUndeliveredReview(
                 ctx,

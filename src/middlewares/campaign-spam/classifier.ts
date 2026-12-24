@@ -332,7 +332,7 @@ export function isCampaignCandidate(signals: CampaignMessageSignals): boolean {
 }
 
 /**
- * Tells whether confirming this message may teach its signature to the network. A learned signature bans
+ * Tells whether confirming this message may teach its signature to the network. A learned signature mutes
  * everyone who sends the same text, and signatures ignore the value of numbers (`每天100` equals `每天5`), so
  * short, generic, or non-campaign messages only count against the account.
  */

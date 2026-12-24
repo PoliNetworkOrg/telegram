@@ -136,7 +136,11 @@ return 1
 
 export type CampaignRedis = {
   get(key: string): Promise<string | null>
-  set(key: string, value: string, options?: { EX?: number; NX?: boolean }): Promise<string | null>
+  set(
+    key: string,
+    value: string,
+    options?: { EX?: number; KEEPTTL?: boolean; NX?: boolean; XX?: boolean }
+  ): Promise<string | null>
   del(key: string): Promise<number>
   exists(key: string): Promise<number>
   sAdd(key: string, member: string): Promise<number>
@@ -156,18 +160,24 @@ export type CampaignBanAllClaim =
 /** The undecided review of one account in one chat, used to group its repeated attempts. */
 export type CampaignOpenReview = {
   cardMessageId: number
+  /** Suspicious messages so far: zero while the review is only about the join. */
   attempts: number
   firstAttemptAt: number
-  /** The highest level reached so far; absent on reviews opened before levels were stored. */
+  /** The highest level a message reached so far; absent for joins and on reviews opened before levels were stored. */
   suspicion?: CampaignMessageSuspicion
 }
 
 export type CampaignReleaseResult = "released" | "stale" | "not_released"
 /**
  * `first_post` restricts nothing: it marks members whose first message is still to be checked. `review` is read-only
- * and `supervised` text-only; both last until a moderator decides.
+ * and `supervised` text-only until the first suspicious message, whose mute takes over; both states last until a
+ * moderator decides.
  */
 export type CampaignPendingState = "first_post" | "review" | "supervised"
+
+function serializeOpenReview({ cardMessageId, attempts, firstAttemptAt, suspicion }: CampaignOpenReview): string {
+  return [cardMessageId, attempts, firstAttemptAt, suspicion ?? ""].join(":")
+}
 
 export class CampaignActorOperationBusyError extends Error {
   constructor() {
@@ -204,6 +214,8 @@ export type CampaignActorMutations = {
   assertOwned(): Promise<void>
   clearCurrentReview(chatId: number, reviewId: string): Promise<void>
   isCurrentReview(chatId: number, reviewId: string): Promise<boolean>
+  /** Updates what the undecided review groups, leaving its card and its lifetime as they are. */
+  updateOpenReview(chatId: number, openReview: CampaignOpenReview): Promise<void>
   /** Makes a review the only decidable one, together with the attempts it groups when it has any. */
   markCurrentReview(chatId: number, reviewId: string, openReview?: CampaignOpenReview): Promise<void>
   openReview(chatId: number): Promise<CampaignOpenReview | null>
@@ -605,6 +617,13 @@ export class CampaignReputation {
           await assertOwned()
           return this.openReviewUnlocked(chatId, actor.id)
         },
+        updateOpenReview: async (chatId, openReview) => {
+          await assertOwned()
+          await this.client.set(this.openReviewKey(chatId, actor.id), serializeOpenReview(openReview), {
+            KEEPTTL: true,
+            XX: true,
+          })
+        },
         recordConfirmed: async (signals) => {
           await assertOwned()
           await this.recordConfirmedUnlocked(signals, actor)
@@ -801,13 +820,7 @@ export class CampaignReputation {
     }
     await this.client.eval(MARK_CURRENT_REVIEW_SCRIPT, {
       keys: [currentReviewKey, this.openReviewKey(chatId, actorId)],
-      arguments: [
-        fingerprint,
-        [openReview.cardMessageId, openReview.attempts, openReview.firstAttemptAt, openReview.suspicion ?? ""].join(
-          ":"
-        ),
-        String(CAMPAIGN_REVIEW_RETENTION_SECONDS),
-      ],
+      arguments: [fingerprint, serializeOpenReview(openReview), String(CAMPAIGN_REVIEW_RETENTION_SECONDS)],
     })
   }
 
@@ -828,7 +841,7 @@ export class CampaignReputation {
     if (stored === null) return null
     const [suspicion] = stored.split(":").slice(3)
     const [cardMessageId, attempts, firstAttemptAt] = stored.split(":").map(Number)
-    if (!cardMessageId || !attempts || !firstAttemptAt) return null
+    if (!cardMessageId || attempts === undefined || Number.isNaN(attempts) || !firstAttemptAt) return null
     return {
       cardMessageId,
       attempts,
