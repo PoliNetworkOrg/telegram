@@ -112,19 +112,17 @@ function telegramAppInvites(url: URL): Invite[] {
   if (action.startsWith("join")) return values("invite").flatMap(telegramInvite)
   if (action.startsWith("addlist")) return values("slug").flatMap(telegramInvite)
   // iOS opens the `t.me` link it makes of these. For `resolve` it takes the last of each parameter, named exactly so:
-  // reading only that one also keeps a message full of them fast. It skips a value whose escapes are not valid UTF-8,
-  // so the last valid one is read too
+  // reading only that one also keeps a message full of them fast. It skips every value whose escapes are not valid
+  // UTF-8, so the link is read once with those values and once without: never a mix of the two
   if (action.startsWith("resolve")) {
     const escaped = url.search.slice(1).split("&").filter(Boolean)
     const params = [...url.searchParams].map(([name, value], i) => ({ name, value, escaped: escaped[i] }))
-    const last = (key: string) => {
-      const isSet = ({ name, value }: (typeof params)[number]) => name === key && value !== ""
-      const valid = params.findLast((param) => isSet(param) && hasValidEscapes(param.escaped))
-      return [...new Set([params.findLast(isSet)?.value ?? "", valid?.value ?? ""])]
-    }
-    const apps = last("appname")
-    const paths = last("domain").flatMap((domain) => apps.map((app) => `${domain}/${app}`))
-    return [...last("phone").map((phone) => `+${phone}`), ...paths].flatMap(telegramLinkInvites)
+    const paths = [() => true, hasValidEscapes].flatMap((isRead) => {
+      const last = (key: string) =>
+        params.findLast((param) => param.name === key && param.value !== "" && isRead(param.escaped))?.value ?? ""
+      return [`+${last("phone")}`, `${last("domain")}/${last("appname")}`]
+    })
+    return [...new Set(paths)].flatMap(telegramLinkInvites)
   }
   if (action.startsWith("boost")) return values("domain").flatMap(telegramLinkInvites)
   return []
