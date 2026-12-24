@@ -17,6 +17,8 @@ export type ModerationAction = {
   target: User
   chat: Chat
   preDeleteRes?: PreDeleteResult | null
+  /** Whether to post the temporary notice in the group where the action happened. Defaults to true. */
+  notifyInChat?: boolean
 } & (
   | {
       action: "BAN" | "MUTE"
