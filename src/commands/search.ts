@@ -3,7 +3,7 @@ import { serviceBackend } from "@/backend"
 import type { CommandAccess } from "@/commands/access"
 import { CommandsCollection } from "@/lib/managed-commands"
 import { isFromGroupChat } from "@/utils/chat"
-import { fmt, fmtChat, fmtUser } from "@/utils/format"
+import { fmt, fmtSenderChat, fmtUser } from "@/utils/format"
 import { ephemeral } from "@/utils/messages"
 
 const LIMIT = 9
@@ -52,7 +52,7 @@ export const search = new CommandsCollection<CommandAccess>().createCommand({
         // in code, so that Telegram does not turn the query into links
         n`${i`Query:`} ${code`${args.query}`}`,
         isFromGroupChat(context)
-          ? n`${i`Requested by:`} ${senderChat ? fmtChat(senderChat) : fmtUser(context.from)}`
+          ? n`${i`Requested by:`} ${senderChat ? fmtSenderChat(senderChat) : fmtUser(context.from)}`
           : undefined,
         n`${i`Count:`} ${b`${res.count}`} (max ${LIMIT})`,
         ...(noInviteLink.length ? [b`\nGroups without invite link:`, ...noInviteLink.map((g) => n`- ${g.title}`)] : []),

@@ -10,6 +10,12 @@ const LINK_START =
   /(?<![a-z0-9.-])(?:tg:|(?:[a-z0-9-]+\.)*(?:t\.me|telegram\.(?:me|dog|org)|discord\.gg|discord(?:app)?\.com|whatsapp\.com)\.?(?::\d*)?[/\\?#])/gi
 const TELEGRAM_HOSTS = ["t.me", "telegram.me", "telegram.dog"]
 
+/** What ends a link. A browser drops U+FEFF from a host, although `\s` matches it. */
+const SPACE = /[^\S\ufeff]+/
+
+/** Only hosts have dots, so `t.me.example.com:443/` does not start with a scheme. */
+const SCHEME = /^[a-z][a-z\d+-]*:/i
+
 /** A `.` or `..` path segment, also escaped: a browser removes it, Telegram's apps keep it. */
 const DOT_SEGMENT = /(?<=[/\\])(?:\.|%2e){1,2}(?=[/\\?#]|$)/gi
 
@@ -30,8 +36,8 @@ const TELEGRAM_INVITE_PATH = /^\/+(?:s\/+)*(?:[+ ]|(joinchat|joinchannel|addlist
 export function extractInvites(inputs: string[]): Invite[] {
   const links = new Set<string>()
   for (const input of inputs) {
-    if (!/\s/.test(input)) links.add(/^[a-z][a-z\d+.-]*:/i.test(input) ? input : `https://${input}`)
-    for (const word of input.split(/\s+/)) {
+    if (!SPACE.test(input)) links.add(SCHEME.test(input) ? input : `https://${input}`)
+    for (const word of input.split(SPACE)) {
       const starts = [...word.matchAll(LINK_START)].map(({ index }) => index)
       // Two joined links are both found. Only the first is read to the end of the word: reading them all to there takes
       // too long when there are many, and Telegram marks each link it opens with an entity, which is read whole above
@@ -101,13 +107,32 @@ function telegramAppInvites(url: URL): Invite[] {
   if (action.startsWith("join")) return values("invite").flatMap(telegramInvite)
   if (action.startsWith("addlist")) return values("slug").flatMap(telegramInvite)
   // iOS opens the `t.me` link it makes of these. For `resolve` it takes the last of each parameter, named exactly so:
-  // reading only that one also keeps a message full of them fast
-  const last = (key: string) => url.searchParams.getAll(key).findLast(Boolean) ?? ""
+  // reading only that one also keeps a message full of them fast. It skips a value whose escapes are not valid UTF-8,
+  // so the last valid one is read too
   if (action.startsWith("resolve")) {
-    return [`+${last("phone")}`, `${last("domain")}/${last("appname")}`].flatMap(telegramLinkInvites)
+    const escaped = url.search.slice(1).split("&").filter(Boolean)
+    const params = [...url.searchParams].map(([name, value], i) => ({ name, value, escaped: escaped[i] }))
+    const last = (key: string) => {
+      const isSet = ({ name, value }: (typeof params)[number]) => name === key && value !== ""
+      const valid = params.findLast((param) => isSet(param) && hasValidEscapes(param.escaped))
+      return [...new Set([params.findLast(isSet)?.value ?? "", valid?.value ?? ""])]
+    }
+    const apps = last("appname")
+    const paths = last("domain").flatMap((domain) => apps.map((app) => `${domain}/${app}`))
+    return [...last("phone").map((phone) => `+${phone}`), ...paths].flatMap(telegramLinkInvites)
   }
   if (action.startsWith("boost")) return values("domain").flatMap(telegramLinkInvites)
   return []
+}
+
+/** Whether the escapes decode to valid UTF-8. A `%` that starts no escape is a plain character. */
+function hasValidEscapes(text: string): boolean {
+  try {
+    decodeURIComponent(text.replace(/%(?![0-9a-f]{2})/gi, "%25"))
+    return true
+  } catch {
+    return false
+  }
 }
 
 function telegramLinkInvites(path: string): Invite[] {

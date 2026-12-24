@@ -101,6 +101,11 @@ describe("checkForAllowedLinks: invite links", () => {
     "https://joinchat.example.com/SpamCode",
     "https://folder.example.com/t.me",
     "https://s.t.me.example.com/+SpamCode",
+    "joinchat.t.me.example.com:443/AbCdEfGh123",
+    "tg://resolve?domain=%2BAbCdEfGh123&domain=%FF",
+    "tg://resolve?domain=polinetwork&domain=%FF&appname=app&appname=%FF",
+    `${OWN_LINK}\ufeffciao`,
+    "https://t\ufeff.me/+AbCdEfGh123",
   ])("allows %s", async (text) => {
     await expect(checkForAllowedLinks([text])).resolves.toBe(true)
   })
@@ -206,6 +211,19 @@ describe("checkForAllowedLinks: invite links", () => {
     `https://t${"\u00ad".repeat(300)}.me/+SpamCode`,
     `https://t${"%C2%AD".repeat(300)}.me/+SpamCode`,
     `https://${"a".repeat(300)}@t.me/+SpamCode`,
+    "tg://resolve?domain=%2BSpamCode&domain=%FF",
+    "tg://resolve?phone=SpamCode&phone=%FF",
+    "tg://resolve?domain=joinchat&appname=SpamCode&appname=%FF",
+    "tg://resolve?domain=joinchat&domain=%FF&appname=SpamCode",
+    "tg://resolve?domain=joinchat%2FSpamCode%2F%EF%BF%BD&domain=%FF",
+    "tg://resolve?domain=%2BSpamCode&domain=%EF%BF%BD%FF",
+    "tg://resolve?domain=joinchat%2FSpamCode%2F%zz&domain=%FF",
+    "https://t\ufeff.me/+SpamCode",
+    "https://discord\ufeff.gg/abc",
+    "ciao\ufeffhttps://t.me/+SpamCode",
+    "https://t.me/polinetwork\ufeffhttps://t.me/+SpamCode",
+    "joinchat.t.me.example.com:443/SpamCode",
+    "joinchat.t.me.example.com:/SpamCode",
   ])("refuses %s", async (text) => {
     await expect(checkForAllowedLinks([text])).resolves.toBe(false)
   })
