@@ -25,10 +25,16 @@ export const del = new CommandsCollection<CommandAccess>("Deletion").createComma
     })
 
     const res = await Moderation.deleteMessages([repliedTo], context.from, "Command /del")
-    if (res.isErr())
+    if (res.isErr()) {
+      const reason = {
+        TOO_OLD: "Telegram does not allow bots to delete messages older than 48h, delete it manually",
+        NOT_FOUND: "Message already deleted or unreachable",
+        DELETE_ERROR: "Cannot delete the message",
+      }[res.error]
       void ephemeral(
         context,
-        fmt(({ n }) => n`Cannot delete the message`)
+        fmt(({ n }) => n`${reason}`)
       )
+    }
   },
 })
