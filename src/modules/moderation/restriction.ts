@@ -45,8 +45,8 @@ export type KeptRestriction = {
 }
 
 export type AutomaticMuteOptions = {
-  /** Also replaces a longer limit that lets the account write text. */
-  replacesTextOnly?: boolean
+  /** Whether the mute replaces a limit that lets the account write text even if it ends later. */
+  replacesLimit?: (limit: ChatMemberRestricted) => boolean
   /** An earlier status of the member, for when it cannot be read again; undefined if there is none. */
   lastKnown?: ChatMember | null
 }
@@ -66,13 +66,23 @@ export async function restrictionInForce(api: MemberApi, chatId: number, userId:
   return restrictionOf(await readMember(api, chatId, userId))
 }
 
+// An unmute does not give back link previews, so an account without them only is not restricted.
+const LIMITING_PERMISSIONS = SEND_PERMISSIONS.filter((name) => name !== "can_add_web_page_previews")
+
+/** Whether a restriction takes away anything that an unmute gives back. */
+export function limitsSending(restriction: ChatMemberRestricted): boolean {
+  return LIMITING_PERMISSIONS.some((name) => !restriction[name])
+}
+
 /** Whether a full mute until `end` neither loosens nor shortens the restriction in force. */
-function mayMute(current: ChatMemberRestricted, end: number, replacesTextOnly: boolean): boolean {
-  // An unmute does not give back link previews, so an account without them only is not restricted.
-  const sendPermissions = SEND_PERMISSIONS.filter((name) => name !== "can_add_web_page_previews")
-  if (sendPermissions.every((name) => current[name])) return true
-  if (replacesTextOnly && current.can_send_messages) return true
-  if (sendPermissions.some((name) => current[name])) return endOf(current) <= end
+function mayMute(
+  current: ChatMemberRestricted,
+  end: number,
+  replacesLimit: AutomaticMuteOptions["replacesLimit"]
+): boolean {
+  if (!limitsSending(current)) return true
+  if (current.can_send_messages && replacesLimit?.(current)) return true
+  if (LIMITING_PERMISSIONS.some((name) => current[name])) return endOf(current) <= end
   return endOf(current) + NEGLIGIBLE_SECONDS < end
 }
 
@@ -88,7 +98,7 @@ export async function muteAutomatically(
   chatId: number,
   userId: number,
   until: number | undefined,
-  { replacesTextOnly = false, lastKnown }: AutomaticMuteOptions = {}
+  { replacesLimit, lastKnown }: AutomaticMuteOptions = {}
 ): Promise<KeptRestriction | null> {
   return changeMember(chatId, userId, async () => {
     const member = await readMember(api, chatId, userId).catch((error: unknown) => {
@@ -97,7 +107,7 @@ export async function muteAutomatically(
     })
     const current = restrictionOf(member)
     if (current === "banned") return { chatId, kind: "ban", until: null }
-    if (current && !mayMute(current, until ?? Number.POSITIVE_INFINITY, replacesTextOnly)) {
+    if (current && !mayMute(current, until ?? Number.POSITIVE_INFINITY, replacesLimit)) {
       return {
         chatId,
         kind: current.can_send_messages ? "limit" : "mute",

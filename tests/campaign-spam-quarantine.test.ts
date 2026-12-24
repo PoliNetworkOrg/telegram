@@ -202,16 +202,16 @@ describe("campaign quarantine", () => {
     member = mutedUntil(0)
     await receive({ message: { text: "来收米" } })
     expect(lastMute()).toBeNull()
-    expect(lastCard()).toContain("the account is muted until you decide")
+    expect(lastCard()).toContain("the account is muted with no end date, until you decide")
 
     member = mutedUntil(nowSeconds() + 60)
     await receive({ message: { text: "来收米" } })
     expect(lastMute()?.raw).toBe("15m")
 
-    // Being able to write text is no mute: the level decides, as for any other account.
+    // The mute covers a longer limit that still lets the account write text, too.
     member = async () => ({ ...(await mutedUntil(inOneYear)()), can_send_messages: true })
     await receive({ message: { text: "来收米" } })
-    expect(lastMute()?.raw).toBe("15m")
+    expect(lastMute()?.timestamp_s).toBe(inOneYear)
   })
 
   it.each([

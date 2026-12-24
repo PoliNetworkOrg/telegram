@@ -2,6 +2,7 @@ import type { ChatMemberRestricted, ChatPermissions } from "grammy/types"
 import { changeMember } from "@/modules/moderation/member-status"
 import {
   endOf,
+  limitsSending,
   type MemberApi,
   MIN_RESTRICTION_SECONDS,
   nowSeconds,
@@ -57,6 +58,16 @@ export type HoldOutcome = {
 
 function hasPermissions(restriction: ChatMemberRestricted, permissions: SendPermissions): boolean {
   return SEND_PERMISSIONS.every((name) => restriction[name] === permissions[name])
+}
+
+/**
+ * Whether a limit looks like a text-only hold of the guard that lasts at most `maxSeconds`. Telegram does not say who
+ * set it, so the caller must also know from the stored state that the account has one.
+ */
+export function isTextOnlyHold(limit: ChatMemberRestricted, maxSeconds: number): boolean {
+  return (
+    hasPermissions(limit, TEXT_ONLY_PERMISSIONS) && endOf(limit) <= nowSeconds() + maxSeconds + END_TOLERANCE_SECONDS
+  )
 }
 
 /** Whether a hold neither gives back a permission nor merely ends earlier than the same restriction. */
@@ -130,16 +141,24 @@ export async function liftFirstPostHold(
   await changeMember(chatId, userId, async () => {
     const current = await restrictionInForce(api, chatId, userId)
     if (current === null || current === "banned") return
-    if (!hasPermissions(current, TEXT_ONLY_PERMISSIONS)) return
-    if (endOf(current) > nowSeconds() + maxSeconds + END_TOLERANCE_SECONDS) return
+    if (!isTextOnlyHold(current, maxSeconds)) return
     await api.restrictChatMember(chatId, userId, RestrictPermissions.unmute)
   })
 }
 
-/** When the mute in force ends, in Unix time: `Infinity` if never, null if the account can write. */
-export async function mutedUntil(api: MemberApi, chatId: number, userId: number): Promise<number | null> {
+/**
+ * When the restriction that a quarantine must not shorten ends, in Unix time: `Infinity` if never, null if there is none.
+ * A text-only hold of the guard, which lasts at most `holdSeconds`, does not count.
+ */
+export async function restrictedUntil(
+  api: MemberApi,
+  chatId: number,
+  userId: number,
+  holdSeconds: number
+): Promise<number | null> {
   const current = await restrictionInForce(api, chatId, userId)
-  return current === null ? null : muteEnd(current)
+  if (current === null || current === "banned" || !limitsSending(current)) return null
+  return isTextOnlyHold(current, holdSeconds) ? null : endOf(current)
 }
 
 export function muteEnd(restriction: Restriction): number | null {

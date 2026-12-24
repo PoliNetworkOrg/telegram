@@ -11,7 +11,7 @@ import { fmt, fmtUser } from "@/utils/format"
 import { modules } from ".."
 import type { AuditType } from "../audit"
 import { bannedUntil, changeMember, readMember } from "./member-status"
-import { type KeptRestriction, muteAutomatically } from "./restriction"
+import { type AutomaticMuteOptions, type KeptRestriction, muteAutomatically } from "./restriction"
 import type {
   DeleteMessagesError,
   ModerationAction,
@@ -290,7 +290,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
   ): Promise<PerformResult> {
     try {
       const kept = await muteAutomatically(modules.shared.api, chatId, p.target.id, p.duration?.timestamp_s, {
-        replacesTextOnly: p.action === "MUTE" && p.replacesTextOnly,
+        replacesLimit: p.action === "MUTE" ? p.replacesLimit : undefined,
         lastKnown: chatId === p.chat.id ? lastKnown : undefined,
       })
       return ok(kept ? [kept] : [])
@@ -483,7 +483,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     duration: Duration | null,
     messagesToDelete?: Message[],
     reason?: string,
-    options: { replacesTextOnly?: boolean } = {}
+    options: Pick<AutomaticMuteOptions, "replacesLimit"> = {}
   ): Promise<Result<ModerationSuccess, ModerationError>> {
     return await this.moderate(
       {
@@ -494,7 +494,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
         chat,
         duration: duration ?? undefined,
         reason,
-        replacesTextOnly: options.replacesTextOnly,
+        replacesLimit: options.replacesLimit,
       },
       messagesToDelete
     )

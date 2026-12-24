@@ -33,7 +33,7 @@ export type ModerationAction = {
       duration?: Duration
       reason?: string
       /** Only for automatic mutes. */
-      replacesTextOnly?: AutomaticMuteOptions["replacesTextOnly"]
+      replacesLimit?: AutomaticMuteOptions["replacesLimit"]
     }
   | {
       action: "KICK"

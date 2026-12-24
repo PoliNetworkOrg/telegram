@@ -30,7 +30,15 @@ import {
   isLearnableCampaignSignature,
 } from "./classifier"
 import { countEmoji } from "./disguise"
-import { applyHold, type HoldOutcome, liftFirstPostHold, mutedUntil, muteEnd, undoHold } from "./member-hold"
+import {
+  applyHold,
+  type HoldOutcome,
+  isTextOnlyHold,
+  liftFirstPostHold,
+  muteEnd,
+  restrictedUntil,
+  undoHold,
+} from "./member-hold"
 import { campaignMessageInput } from "./message-input"
 import {
   CAMPAIGN_REVIEW_RETENTION_SECONDS,
@@ -66,6 +74,12 @@ async function applyPendingHold(
   if (state !== "review" && state !== "supervised") return null
   // The hold lasts as long as its Redis state, so moderators can always lift it.
   return applyHold(api, chatId, userId, state, CAMPAIGN_REVIEW_RETENTION_SECONDS)
+}
+
+/** How long the text-only hold of an account in this state can last; 0 if it has none. */
+function textOnlyHoldSeconds(state: CampaignPendingState | null): number {
+  if (state === "supervised") return CAMPAIGN_REVIEW_RETENTION_SECONDS
+  return state === "first_post" ? campaignSpamConfig.pendingMemberSeconds : 0
 }
 
 /** What a join found, and the hold it applied, to put everything back when it cannot be completed. */
@@ -467,15 +481,18 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     await this.enforceBanAll(ctx, signals, `Campaign spam: ${classification.reasons.join(", ")}`)
   }
 
-  /** The mute for a quarantined message, or the one already in force if it ends later; null if that one never ends. */
-  private async longestMute(ctx: MessageContext<C>, levelDuration: Duration): Promise<Duration | null> {
+  /** The mute for a quarantined message, extended to the end of a longer restriction in force; null if it never ends. */
+  private async longestMute(
+    ctx: MessageContext<C>,
+    levelDuration: Duration,
+    state: CampaignPendingState | null
+  ): Promise<Duration | null> {
     let end: number | null
     try {
-      end = await mutedUntil(ctx.api, ctx.chatId, ctx.from.id)
+      end = await restrictedUntil(ctx.api, ctx.chatId, ctx.from.id, textOnlyHoldSeconds(state))
     } catch (error) {
       reportDependencyError(error, "restriction lookup")
-      const isHeld = (await this.reputation.pendingState(ctx.chatId, ctx.from.id)) === "review"
-      end = isHeld ? Math.floor(Date.now() / 1000) + CAMPAIGN_REVIEW_RETENTION_SECONDS : null
+      end = state === "review" ? Math.floor(Date.now() / 1000) + CAMPAIGN_REVIEW_RETENTION_SECONDS : null
     }
     if (end === null || end <= levelDuration.timestamp_s) return levelDuration
     return Number.isFinite(end) ? duration.fromUntilDate(end) : null
@@ -514,7 +531,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           campaignSpamConfig.quarantineDurations[suspicion][isRepeated ? "repeat" : "first"]
         )
 
-        const muteDuration = await this.longestMute(ctx, levelDuration)
+        const state = await this.reputation.pendingState(ctx.chatId, ctx.from.id)
+        const muteDuration = await this.longestMute(ctx, levelDuration, state)
 
         // The mute below deletes the message, and a deleted message can no longer be forwarded.
         const evidenceId = await tgLogger.preserveEvidence(ctx.msg)
@@ -526,8 +544,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           muteDuration,
           [ctx.msg],
           `Campaign spam: ${reasons.join(", ")}`,
-          // The level of the message decides, also for a Low account that can write text only.
-          { replacesTextOnly: true }
+          // Only the level counts for an account that the guard itself holds text-only.
+          { replacesLimit: (limit) => isTextOnlyHold(limit, textOnlyHoldSeconds(state)) }
         )
         if (result.isErr()) {
           const { error } = result

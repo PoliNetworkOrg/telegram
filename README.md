@@ -101,9 +101,13 @@ which does not come back when the mute ends or when the account leaves and joins
 name, never loosens the hold of an undecided review.
 
 Telegram keeps one restriction per member, so the guard replaces the one in force, whoever set it, only with a stricter
-or longer one: a mute already in force stays when it ends later than the mute of the level, and instead of the text-only
-limit of a Low account. It lifts only a hold it recognizes as its own. If it cannot read the restriction in force,
-it neither holds nor lifts anything, but still mutes the author of a suspicious message. `Release`, `/unmute` and a change made in Telegram by an administrator always apply.
+or longer one. A mute already in force stays when it ends later than the mute of the level, and instead of the text-only
+limit of a Low account. When a limit that still lets the account write something ends later, the mute lasts until then, or
+has no end if the limit is permanent. Only the guard's own text-only holds do not extend it. The guard recognizes them by
+the stored state of the account, the exact permissions, and an end no later than the hold could have; any other limit
+counts as set by a person. It lifts only a hold it recognizes as its own. If it cannot read the restriction in force, it
+neither holds nor lifts anything, but still mutes the author of a suspicious message. `Release`, `/unmute` and a change
+made in Telegram by an administrator always apply, also to a limit that the mute replaced.
 
 Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
 message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also mute
@@ -140,8 +144,8 @@ force, whoever set it, when it is stricter or lasts longer. They all go through 
 `src/modules/moderation/restriction.ts`, in the same per-member queue as every other change:
 
 - A mute that ends later stays, and so does one without an end date. One that ends sooner, or has ended, is replaced.
-- A limit that still lets the account write text stays when it ends later than the new mute. Only the mute of a campaign
-  review replaces it, because there the level decides, as described above.
+- A limit that still lets the account write something stays when it ends later than the new mute, except for a campaign
+  review: that always mutes the account, until the limit would have ended, or with no end if the limit is permanent.
 - A ban or a kick stays. A restriction outlives leaving the group, so it also counts for accounts that left.
 - When the restriction cannot be read, the bot goes by the status it read earlier for the same message, and mutes if there
   is none.
