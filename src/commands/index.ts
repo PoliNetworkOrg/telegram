@@ -18,6 +18,7 @@ import { moderation } from "./moderation"
 import { pin } from "./pin"
 import { report } from "./report"
 import { search } from "./search"
+import { testrich } from "./test/rich"
 
 const adapter = new RedisFallbackAdapter<VersionedState<ConversationData>>({
   redis,
@@ -133,4 +134,4 @@ export const commands = new ManagedCommands<Context, ConversationContext, Comman
       )
     },
   })
-  .withCollection(report, search, management, moderation, pin, invite)
+  .withCollection(report, search, management, moderation, pin, invite, testrich)
