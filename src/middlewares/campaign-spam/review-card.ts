@@ -204,12 +204,16 @@ function formatMessage(message: NonNullable<CampaignReviewEvidence["message"]>):
 }
 
 function formatStatus(
-  { message, mutedUntil }: CampaignReviewEvidence,
+  { message, mutedUntil, attempts }: CampaignReviewEvidence,
   suspicion: CampaignSuspicion
 ): FormattedString[] {
   if (!message && suspicion === "low")
     return [
       fmt`👀 ${bold("Now:")} it can write text only, and every message is checked. This lasts until you decide or it sends something suspicious: then a temporary mute takes over and a new card replaces this one. It has not written anything yet, so you are judging the profile alone.`,
+    ]
+  if (!message && attempts)
+    return [
+      fmt`🔒 ${bold("Now:")} it can read but not write until you decide. It joined again after sending something suspicious, shown on the card that this one replaces.`,
     ]
   if (!message)
     return [

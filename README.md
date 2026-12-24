@@ -97,7 +97,8 @@ A repeated offence in the same chat sends a new card, with the attempt count, th
 of an undecided review can rise but never drops. If the new card cannot be delivered, the previous one stays valid and
 the review still keeps the new level and attempt count. Joins above Low stay read-only until a moderator decides. If a Low
 account sends a suspicious message, it rises to the level of that message: the mute replaces the text-only restriction,
-which does not come back when the mute ends or when the account leaves and joins again.
+which does not come back when the mute ends or when the account leaves and joins again. Joining again, even under another
+name, never loosens the hold of an undecided review.
 
 Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
 message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also mute
@@ -117,8 +118,8 @@ display-name fingerprints repeated by three confirmed campaign accounts. A no-us
 campaign markers stays read-only for moderator review; a partial exact match may write text only, as long as it sends nothing suspicious. One benign post and
 the ordinary timeout cannot clear either review hold. Names that many people share, such as `A`, `gg`, or a single first name, never
 count as a match. Review permissions, callback data, pending state, and replay protection share a
-bounded 365-day lifecycle. If the review item cannot be delivered, the restriction is lifted and the account follows the
-ordinary first-post path. Profile metadata alone never triggers an automatic decline.
+bounded 365-day lifecycle. If the review item cannot be delivered and no earlier one is undecided, the restriction is
+lifted and the account follows the ordinary first-post path. Profile metadata alone never triggers an automatic decline.
 
 Console logs use the `[CampaignSpam]` prefix through the existing Pino logger. They report startup, suspicious and
 first-post classifications with reasons and cross-chat counts, join decisions and restrictions, passed first-post checks,

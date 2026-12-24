@@ -87,10 +87,10 @@ function hasMessageAttempts(review: CampaignOpenReview | null): review is Campai
   return review !== null && review.attempts > 0
 }
 
-/**
- * Whether the account already rose above Low by sending something suspicious. Joining again must then neither loosen
- * its mute to text-only nor replace the card about its message.
- */
+/** From the loosest hold to the strictest. */
+const HOLD_STRICTNESS: Record<CampaignPendingState, number> = { first_post: 0, supervised: 1, review: 2 }
+
+/** Whether the account already rose above Low by sending something suspicious: a text-only hold would loosen its mute. */
 async function hasOutgrownLow(
   mutations: CampaignActorMutations,
   chatId: number,
@@ -320,7 +320,27 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     }
   }
 
-  /** Sends the review of a join, remembering its card so that a later review can replace it. */
+  /**
+   * The hold of an undecided review that this join, under a different name or after a suspicious message, would loosen.
+   * That review then stays as it is, with its card: only a moderator can lower it.
+   */
+  private async stricterHold(
+    mutations: CampaignActorMutations,
+    chatId: number,
+    actorId: number,
+    state: CampaignPendingState
+  ): Promise<CampaignPendingState | null> {
+    const stored = await this.pendingMemberState(chatId, actorId)
+    if (stored !== null && HOLD_STRICTNESS[stored] > HOLD_STRICTNESS[state]) return stored
+    if (!(await hasOutgrownLow(mutations, chatId, state))) return null
+    await this.reputation.markPending(chatId, actorId, state)
+    return state
+  }
+
+  /**
+   * Sends the review of a join and makes it the current one. Returns false when moderators have no card to decide on:
+   * if only the new one fails, an earlier one stays current.
+   */
   private async queueJoinReview(
     ctx: C,
     review: CampaignSpamReview,
@@ -328,21 +348,22 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     mutations: CampaignActorMutations
   ): Promise<boolean> {
     const joinedAt = Date.now()
-    const cardMessageId = await this.queueReview(ctx, review, { joinedAt, matchingProfiles })
-    if (cardMessageId === null) return false
-    try {
-      const previous = await mutations.openReview(review.chat.id)
-      await mutations.markCurrentReview(review.chat.id, review.reviewId, {
-        attempts: 0,
-        firstAttemptAt: joinedAt,
-        ...previous,
-        cardMessageId,
-      })
-      if (previous) await modules.get("tgLogger").supersedeActionRequired(previous.cardMessageId, cardMessageId)
-    } catch (error) {
-      // The review is already current: only its card would not be marked as replaced.
-      reportDependencyError(error, "join review recording")
-    }
+    const previous = await mutations.openReview(review.chat.id)
+    const cardMessageId = await this.queueReview(ctx, review, {
+      joinedAt,
+      matchingProfiles,
+      suspicion: previous?.suspicion === "high" ? "high" : joinSuspicion(review.reasons),
+      ...(hasMessageAttempts(previous) ? { attempts: previous.attempts, firstAttemptAt: previous.firstAttemptAt } : {}),
+    })
+    if (cardMessageId === null) return previous !== null
+    // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
+    await mutations.markCurrentReview(review.chat.id, review.reviewId, {
+      attempts: 0,
+      firstAttemptAt: joinedAt,
+      ...previous,
+      cardMessageId,
+    })
+    if (previous) await modules.get("tgLogger").supersedeActionRequired(previous.cardMessageId, cardMessageId)
     return true
   }
 
@@ -694,11 +715,18 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
     try {
       await this.reputation.runActorOperation(campaignActorFromUser(newMember.user), async (mutations) => {
+        const earlierHold = await this.stricterHold(mutations, ctx.chat.id, newMember.user.id, pendingState)
+        if (earlierHold) {
+          if (!(await hasOutgrownLow(mutations, ctx.chat.id, earlierHold)))
+            await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, earlierHold)
+          ctx.point.tag("campaign_spam_member_join_outcome", "earlier_review_kept")
+          return
+        }
         try {
           await mutations.assertOwned()
           await this.reputation.markPending(ctx.chat.id, newMember.user.id, pendingState)
-          const outgrownLow = await hasOutgrownLow(mutations, ctx.chat.id, pendingState)
-          if (!outgrownLow) await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, pendingState)
+          await mutations.assertOwned()
+          await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, pendingState)
           await mutations.assertOwned()
           ctx.point.tag("campaign_spam_member_join_outcome", review ? "restricted" : "unrestricted")
           logger.info(
@@ -706,18 +734,14 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
             "[CampaignSpam] Direct join recorded"
           )
 
-          if (review && !outgrownLow) {
-            await mutations.markCurrentReview(ctx.chat.id, review.reviewId)
-            if (!(await this.queueJoinReview(ctx, review, joinReputation?.profileAuthors, mutations))) {
-              await mutations.clearCurrentReview(ctx.chat.id, review.reviewId)
-              await this.downgradeUndeliveredReview(
-                ctx,
-                ctx.chat.id,
-                newMember.user.id,
-                "campaign_spam_member_join_outcome",
-                mutations.assertOwned
-              )
-            }
+          if (review && !(await this.queueJoinReview(ctx, review, joinReputation?.profileAuthors, mutations))) {
+            await this.downgradeUndeliveredReview(
+              ctx,
+              ctx.chat.id,
+              newMember.user.id,
+              "campaign_spam_member_join_outcome",
+              mutations.assertOwned
+            )
           }
         } catch (error) {
           const restored = await this.restorePendingAdmission(
@@ -817,32 +841,36 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
     try {
       await this.reputation.runActorOperation(campaignActorFromUser(user), async (mutations) => {
+        if (await this.stricterHold(mutations, ctx.chat.id, user.id, pendingState)) {
+          await this.reputation.recordJoin(user.id)
+          await mutations.assertOwned()
+          // Telegram keeps the restriction of an account that left; if it was gone, the member update restores it.
+          await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
+          approved = true
+          ctx.point.tag("campaign_spam_join_outcome", "approved_earlier_review_kept")
+          return
+        }
         try {
           await mutations.assertOwned()
           await this.reputation.recordJoin(user.id)
           await this.reputation.markPending(ctx.chat.id, user.id, pendingState)
-          const outgrownLow = await hasOutgrownLow(mutations, ctx.chat.id, pendingState)
           await mutations.assertOwned()
           await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
           approved = true
           await mutations.assertOwned()
-          if (!outgrownLow) await applyPendingHold(ctx.api, ctx.chat.id, user.id, pendingState)
+          await applyPendingHold(ctx.api, ctx.chat.id, user.id, pendingState)
           await mutations.assertOwned()
           ctx.point.tag("campaign_spam_join_outcome", review ? "approved_restricted" : "approved")
           logger.info({ actorId: user.id, chatId: ctx.chat.id, pendingState }, "[CampaignSpam] Join approved")
 
-          if (review && !outgrownLow) {
-            await mutations.markCurrentReview(ctx.chat.id, review.reviewId)
-            if (!(await this.queueJoinReview(ctx, review, joinReputation.profileAuthors, mutations))) {
-              await mutations.clearCurrentReview(ctx.chat.id, review.reviewId)
-              await this.downgradeUndeliveredReview(
-                ctx,
-                ctx.chat.id,
-                user.id,
-                "campaign_spam_join_outcome",
-                mutations.assertOwned
-              )
-            }
+          if (review && !(await this.queueJoinReview(ctx, review, joinReputation.profileAuthors, mutations))) {
+            await this.downgradeUndeliveredReview(
+              ctx,
+              ctx.chat.id,
+              user.id,
+              "campaign_spam_join_outcome",
+              mutations.assertOwned
+            )
           }
         } catch (error) {
           if (approved) {
