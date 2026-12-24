@@ -91,6 +91,7 @@ vi.mock("@/middlewares/campaign-spam/service", async () => {
     campaignSpamReputation: {
       inspectAndRecord: async () => EMPTY_CAMPAIGN_REPUTATION,
       pendingState: mocks.pendingState,
+      openReview: mocks.openReview,
       runActorOperation: async (_actor: unknown, operation: (m: typeof mutations) => unknown) => operation(mutations),
     },
   }

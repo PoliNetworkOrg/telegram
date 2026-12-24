@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto"
 import type { User } from "grammy/types"
+import { wait } from "@/utils/wait"
 import type { CampaignMessageSignals, CampaignReputationSnapshot } from "./classifier"
 import {
   campaignIndicatorHash,
@@ -16,6 +17,9 @@ export const CAMPAIGN_REPUTATION_KEY_PREFIX = "moderation:campaign:v2"
 export const CAMPAIGN_REVIEW_RETENTION_SECONDS = 365 * 86_400
 const BAN_ALL_IDEMPOTENCY_RETENTION_SECONDS = 30 * 86_400
 const OPERATION_LEASE_SECONDS = 300
+/** Long enough for a decision or an admission in progress. The updates of the chat wait too, so it must stay short. */
+const ACTOR_OPERATION_WAIT_MS = 10_000
+const ACTOR_OPERATION_RETRY_MS = 250
 const RELEASE_LEASE_SCRIPT = `
 if redis.call("get", KEYS[1]) == ARGV[1] then
   return redis.call("del", KEYS[1])
@@ -165,6 +169,10 @@ export type CampaignOpenReview = {
   firstAttemptAt: number
   /** The highest level a message reached so far; absent for joins and on reviews opened before levels were stored. */
   suspicion?: CampaignMessageSuspicion
+  /** When the mute of the last attempt was in force; absent for joins and on reviews opened by older versions. */
+  mutedAt?: number
+  /** Whether the card of the last attempt could not be delivered, so that `cardMessageId` is an earlier one. */
+  isCardMissing?: boolean
 }
 
 export type CampaignReleaseResult = "released" | "stale" | "not_released"
@@ -177,8 +185,9 @@ export type CampaignReleaseResult = "released" | "stale" | "not_released"
  */
 export type CampaignPendingState = "unrestricted" | "first_post" | "review" | "supervised"
 
-function serializeOpenReview({ cardMessageId, attempts, firstAttemptAt, suspicion }: CampaignOpenReview): string {
-  return [cardMessageId, attempts, firstAttemptAt, suspicion ?? ""].join(":")
+function serializeOpenReview(review: CampaignOpenReview): string {
+  const { cardMessageId, attempts, firstAttemptAt, suspicion, mutedAt, isCardMissing } = review
+  return [cardMessageId, attempts, firstAttemptAt, suspicion ?? "", mutedAt ?? "", isCardMissing ? 1 : ""].join(":")
 }
 
 export class CampaignActorOperationBusyError extends Error {
@@ -223,6 +232,8 @@ export type CampaignActorMutations = {
   /** Makes a review the only decidable one, together with the attempts it groups when it has any. */
   markCurrentReview(chatId: number, reviewId: string, openReview?: CampaignOpenReview): Promise<void>
   openReview(chatId: number): Promise<CampaignOpenReview | null>
+  /** Whether the last decision about the account was to release it. */
+  isReleased(): Promise<boolean>
   recordConfirmed(signals: CampaignConfirmationSignals): Promise<void>
   recordDeniedActor(): Promise<void>
 }
@@ -376,10 +387,16 @@ export class CampaignReputation {
 
   private async withActorMutation<T>(
     actorId: number,
-    operation: (assertOwned: () => Promise<void>) => Promise<T>
+    operation: (assertOwned: () => Promise<void>) => Promise<T>,
+    waitMs = 0
   ): Promise<T> {
     const key = this.userKey("actor-operation", actorId)
-    const token = await this.claimLease(key)
+    const deadline = Date.now() + waitMs
+    let token = await this.claimLease(key)
+    while (!token && Date.now() < deadline) {
+      await wait(ACTOR_OPERATION_RETRY_MS)
+      token = await this.claimLease(key)
+    }
     if (!token) throw new CampaignActorOperationBusyError()
     try {
       const assertOwned = () => this.assertLeaseOwned(key, token)
@@ -597,12 +614,16 @@ export class CampaignReputation {
     })
   }
 
-  /** Runs one actor workflow with mutation helpers that cannot deadlock on the same lease. */
+  /**
+   * Runs one actor workflow with mutation helpers that cannot deadlock on the same lease. While another one is in
+   * progress it fails at once, or with `wait` only after a few seconds: what was read before may be outdated by then.
+   */
   async runActorOperation<T>(
     actor: CampaignActor,
-    operation: (mutations: CampaignActorMutations) => Promise<T>
+    operation: (mutations: CampaignActorMutations) => Promise<T>,
+    options: { wait?: boolean } = {}
   ): Promise<T> {
-    return this.withActorMutation(actor.id, (assertOwned) =>
+    const run = (assertOwned: () => Promise<void>) =>
       operation({
         assertOwned,
         clearCurrentReview: async (chatId, reviewId) => {
@@ -623,7 +644,11 @@ export class CampaignReputation {
         },
         openReview: async (chatId) => {
           await assertOwned()
-          return this.openReviewUnlocked(chatId, actor.id)
+          return this.openReview(chatId, actor.id)
+        },
+        isReleased: async () => {
+          await assertOwned()
+          return (await this.client.exists(this.userKey("user-allow", actor.id))) > 0
         },
         updateOpenReview: async (chatId, openReview) => {
           await assertOwned()
@@ -641,7 +666,7 @@ export class CampaignReputation {
           await this.recordDeniedActorUnlocked(actor)
         },
       })
-    )
+    return this.withActorMutation(actor.id, run, options.wait ? ACTOR_OPERATION_WAIT_MS : 0)
   }
 
   private async recordConfirmedUnlocked(signals: CampaignConfirmationSignals, actor: CampaignActor): Promise<void> {
@@ -844,10 +869,11 @@ export class CampaignReputation {
     })
   }
 
-  private async openReviewUnlocked(chatId: number, actorId: number): Promise<CampaignOpenReview | null> {
+  /** Reads the undecided review of an account in a chat. Outside an actor operation it may change at any time. */
+  async openReview(chatId: number, actorId: number): Promise<CampaignOpenReview | null> {
     const stored = await this.client.get(this.openReviewKey(chatId, actorId))
     if (stored === null) return null
-    const [suspicion] = stored.split(":").slice(3)
+    const [suspicion, mutedAt, isCardMissing] = stored.split(":").slice(3)
     const [cardMessageId, attempts, firstAttemptAt] = stored.split(":").map(Number)
     if (!cardMessageId || attempts === undefined || Number.isNaN(attempts) || !firstAttemptAt) return null
     return {
@@ -855,6 +881,8 @@ export class CampaignReputation {
       attempts,
       firstAttemptAt,
       ...(suspicion === "high" || suspicion === "medium" ? { suspicion } : {}),
+      ...(mutedAt ? { mutedAt: Number(mutedAt) } : {}),
+      ...(isCardMissing ? { isCardMissing: true } : {}),
     }
   }
 
