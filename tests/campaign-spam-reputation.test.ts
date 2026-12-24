@@ -56,12 +56,17 @@ class MemoryRedis implements CampaignRedis {
     return this.strings.get(key) ?? null
   }
 
-  async set(key: string, value: string, options?: { EX?: number; NX?: boolean }): Promise<string | null> {
+  async set(
+    key: string,
+    value: string,
+    options?: { EX?: number; KEEPTTL?: boolean; NX?: boolean; XX?: boolean }
+  ): Promise<string | null> {
     this.purgeKey(key)
     if (options?.NX && this.strings.has(key)) return null
+    if (options?.XX && !this.strings.has(key)) return null
     this.strings.set(key, value)
     if (options?.EX) this.expirations.set(key, this.now() + options.EX * 1000)
-    else this.expirations.delete(key)
+    else if (!options?.KEEPTTL) this.expirations.delete(key)
     return "OK"
   }
 
@@ -290,8 +295,10 @@ class MemoryRedis implements CampaignRedis {
 
 const config: CampaignSpamConfig = {
   fingerprintSecret: CAMPAIGN_TEST_SECRET,
-  quarantineDuration: "10m",
-  repeatQuarantineDuration: "1d",
+  quarantineDurations: {
+    high: { first: "6h", repeat: "2d" },
+    medium: { first: "15m", repeat: "2h" },
+  },
   burstWindowSeconds: 600,
   burstAuthorThreshold: 3,
   burstChatThreshold: 2,
@@ -408,7 +415,7 @@ describe("campaign reputation", () => {
 
   it("groups repeated attempts until the review is decided", async () => {
     const actor = { id: 7, firstName: "Repeated Sender" }
-    const open = { cardMessageId: 55, attempts: 2, firstAttemptAt: now }
+    const open = { cardMessageId: 55, attempts: 2, firstAttemptAt: now, suspicion: "medium" as const }
 
     await reputation.runActorOperation(actor, async (mutations) => {
       expect(await mutations.openReview(-1001)).toBeNull()
@@ -426,7 +433,7 @@ describe("campaign reputation", () => {
   it("never separates a review from its attempts when Redis fails", async () => {
     const actor = { id: 7, firstName: "Repeated Sender" }
     const first = { cardMessageId: 55, attempts: 1, firstAttemptAt: now }
-    const second = { cardMessageId: 56, attempts: 2, firstAttemptAt: now }
+    const second = { cardMessageId: 56, attempts: 2, firstAttemptAt: now, suspicion: "high" as const }
     const evaluate = client.eval.bind(client)
     const failOnce = (name: string) => {
       client.eval = async (script, options) => {
@@ -454,6 +461,32 @@ describe("campaign reputation", () => {
     expect(await release()).toBe("released")
     await reputation.runActorOperation(actor, async (mutations) => {
       expect(await mutations.isCurrentReview(-1001, "review-1")).toBe(false)
+      expect(await mutations.openReview(-1001)).toBeNull()
+    })
+  })
+
+  it("updates an undecided review without extending it, replacing its card, or reopening a decided one", async () => {
+    const actor = { id: 7, firstName: "Repeated Sender" }
+    const join = { cardMessageId: 55, attempts: 0, firstAttemptAt: now }
+    const escalated = { ...join, attempts: 1, suspicion: "high" as const }
+    await reputation.runActorOperation(actor, async (mutations) => {
+      await mutations.markCurrentReview(-1001, "review-1", join)
+      expect(await mutations.openReview(-1001)).toEqual(join)
+      expect(await mutations.hasCurrentReview(-1001)).toBe(true)
+      expect(await mutations.hasCurrentReview(-1002)).toBe(false)
+    })
+
+    now += (CAMPAIGN_REVIEW_RETENTION_SECONDS - 60) * 1000
+    await reputation.runActorOperation(actor, async (mutations) => {
+      await mutations.updateOpenReview(-1001, escalated)
+      expect(await mutations.openReview(-1001)).toEqual(escalated)
+      expect(await mutations.isCurrentReview(-1001, "review-1")).toBe(true)
+    })
+
+    now += 61_000
+    await reputation.runActorOperation(actor, async (mutations) => {
+      expect(await mutations.openReview(-1001)).toBeNull()
+      await mutations.updateOpenReview(-1001, escalated)
       expect(await mutations.openReview(-1001)).toBeNull()
     })
   })
@@ -512,7 +545,7 @@ describe("campaign reputation", () => {
     now += 86_401_000
 
     expect((await reputation.inspectAndRecord(signals, 7, -1001)).freshUser).toBe(false)
-    expect(await reputation.pendingState(-1001, 7)).toBe("first_post")
+    expect(await reputation.pendingState(-1001, 7)).toBe("unrestricted")
 
     now += 518_400_000
     expect(await reputation.pendingState(-1001, 7)).toBeNull()
@@ -801,17 +834,22 @@ describe("campaign reputation", () => {
   })
 
   it("tracks first-post restrictions", async () => {
-    await reputation.markPending(-1001, 7)
+    await reputation.markPending(-1001, 7, "first_post")
     expect(await reputation.pendingState(-1001, 7)).toBe("first_post")
     await reputation.markPending(-1001, 7, "review")
     expect(await reputation.pendingState(-1001, 7)).toBe("review")
+    await reputation.markPending(-1001, 7, "supervised")
+    now += (config.pendingMemberSeconds + 1) * 1000
+    expect(await reputation.pendingState(-1001, 7)).toBe("supervised")
     await reputation.clearPending(-1001, 7)
     expect(await reputation.pendingState(-1001, 7)).toBeNull()
   })
 
   it("keeps reviewed profiles restricted after a benign first post", () => {
     expect(shouldAutoReleasePendingMember("review", true)).toBe(false)
+    expect(shouldAutoReleasePendingMember("supervised", true)).toBe(false)
     expect(shouldAutoReleasePendingMember("first_post", true)).toBe(true)
+    expect(shouldAutoReleasePendingMember("unrestricted", true)).toBe(true)
     expect(shouldAutoReleasePendingMember("first_post", false)).toBe(false)
   })
 

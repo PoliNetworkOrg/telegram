@@ -35,6 +35,7 @@ const { calls, moderationItems, mutations, storedMessage, tgLogger } = vi.hoiste
       assertOwned: vi.fn(async () => {}),
       openReview: vi.fn(async (): Promise<CampaignOpenReview | null> => null),
       markCurrentReview: track("markCurrentReview", undefined),
+      updateOpenReview: vi.fn(async (_chatId: number, _review: CampaignOpenReview) => {}),
       recordConfirmed: vi.fn(async () => {}),
       recordDeniedActor: vi.fn(async () => {}),
     },
@@ -77,6 +78,16 @@ const bot = { id: 7, is_bot: true as const, first_name: "Bot", username: "test_b
   typeof GrammyContext
 >[2]
 
+/** What Telegram says about the account when its message is quarantined. */
+let member: () => Promise<object>
+const mutedUntil = (until_date: number) => async () => ({
+  status: "restricted",
+  is_member: true,
+  user,
+  until_date,
+  can_send_messages: false,
+})
+
 async function receive(update: { message: object } | { edited_message: object }) {
   const base = { message_id: 5, date: nowSeconds(), chat, from: user }
   const filled = Object.fromEntries(Object.entries(update).map(([kind, message]) => [kind, { ...base, ...message }]))
@@ -91,6 +102,7 @@ async function receive(update: { message: object } | { edited_message: object })
   vi.spyOn(ctx, "getAuthor").mockResolvedValue({ status: "member", user } as never)
   vi.spyOn(ctx.api, "getChat").mockResolvedValue({ invite_link: "https://t.me/+invite" } as never)
   vi.spyOn(ctx.api, "restrictChatMember").mockResolvedValue(true)
+  vi.spyOn(ctx.api, "getChatMember").mockImplementation(async () => (await member()) as never)
   await new CampaignSpamGuard().middleware()(ctx, async () => {})
 }
 
@@ -103,6 +115,7 @@ function lastCard(): string {
 beforeEach(() => {
   vi.clearAllMocks()
   calls.length = 0
+  member = async () => ({ status: "member", user })
   mutations.openReview.mockResolvedValue(null)
   storedMessage.mockResolvedValue(null)
   vi.mocked(campaignSpamReputation.inspectAndRecord).mockResolvedValue(EMPTY_CAMPAIGN_REPUTATION)
@@ -116,18 +129,22 @@ beforeEach(() => {
 
 describe("campaign quarantine", () => {
   it("preserves the message before deleting it and shows it to moderators", async () => {
+    vi.mocked(campaignSpamReputation.inspectAndRecord).mockResolvedValue({
+      ...EMPTY_CAMPAIGN_REPUTATION,
+      freshUser: true,
+    })
     await receive({ message: { text: "来收米 @some_handle" } })
 
     expect(calls).toEqual(["preserveEvidence", "mute", "actionRequired", "markCurrentReview"])
     expect(lastCard()).toContain("来收米 @some_handle")
     expect(tgLogger.actionRequired).toHaveBeenCalledWith(expect.anything(), undefined, 70)
-    expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("10m")
+    expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("6h")
     const [item, card] = moderationItems.open.mock.calls[0]
     expect(item).toMatchObject({
       kind: "campaign_review",
       target: { id: 42, name: "Member" },
       message: { text: "来收米 @some_handle", url: null },
-      review: { source: "message", messageDeleted: true, attempts: 1 },
+      review: { source: "message", suspicion: "high", messageDeleted: true, attempts: 1 },
     })
     // The dashboard explains the review with the sentences of the card.
     for (const reason of item.review?.reasons ?? []) expect(lastCard()).toContain(reason)
@@ -136,17 +153,78 @@ describe("campaign quarantine", () => {
   })
 
   it("holds a returning account longer and retires its previous card", async () => {
+    vi.mocked(campaignSpamReputation.inspectAndRecord).mockResolvedValue({
+      ...EMPTY_CAMPAIGN_REPUTATION,
+      freshUser: true,
+    })
     mutations.openReview.mockResolvedValue({ cardMessageId: 60, attempts: 2, firstAttemptAt: Date.now() - 900_000 })
     await receive({ message: { text: "来收米 @some_handle" } })
 
-    expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("1d")
+    expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("2d")
     expect(lastCard()).toContain("Attempt 3")
     expect(mutations.markCurrentReview).toHaveBeenCalledWith(
       chat.id,
       expect.any(String),
-      expect.objectContaining({ cardMessageId: 71, attempts: 3 })
+      expect.objectContaining({ cardMessageId: 71, attempts: 3, suspicion: "high" })
     )
     expect(tgLogger.supersedeActionRequired).toHaveBeenCalledWith(60, 71)
+  })
+
+  it("mutes an established member briefly for a single strong signal", async () => {
+    const firstAttempt = { cardMessageId: 60, attempts: 1, firstAttemptAt: Date.now() }
+    const lastMute = () => vi.mocked(Moderation.mute).mock.calls.at(-1)?.[3]?.raw
+
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBe("15m")
+    expect(lastCard()).toContain("Medium suspicion")
+
+    mutations.openReview.mockResolvedValue({ ...firstAttempt, suspicion: "medium" })
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBe("2h")
+    expect(lastCard()).toContain("Medium suspicion")
+
+    // The level of an undecided review never drops, so a milder message cannot shorten the mute.
+    mutations.openReview.mockResolvedValue({ ...firstAttempt, suspicion: "high" })
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBe("2d")
+    expect(lastCard()).toContain("High suspicion")
+  })
+
+  it("keeps a restriction already in force that lasts longer than the mute", async () => {
+    const lastMute = () => vi.mocked(Moderation.mute).mock.calls.at(-1)?.[3]
+    const inOneYear = nowSeconds() + 364 * 86_400
+
+    member = mutedUntil(inOneYear)
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()?.timestamp_s).toBe(inOneYear)
+    expect(moderationItems.open.mock.calls[0]?.[0].review?.mutedUntil).toEqual(new Date(inOneYear * 1000))
+
+    member = mutedUntil(0)
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBeNull()
+    expect(lastCard()).toContain("the account is muted until you decide")
+
+    member = mutedUntil(nowSeconds() + 60)
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()?.raw).toBe("15m")
+
+    // Being able to write text is no mute: the level decides, as for any other account.
+    member = async () => ({ ...(await mutedUntil(inOneYear)()), can_send_messages: true })
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()?.raw).toBe("15m")
+  })
+
+  it.each([
+    { state: "review" as const, days: 365 },
+    { state: "supervised" as const, days: 0 },
+  ])("falls back to the stored $state when the restriction cannot be read", async ({ state, days }) => {
+    member = async () => {
+      throw new Error("Telegram unavailable")
+    }
+    vi.mocked(campaignSpamReputation.pendingState).mockResolvedValue(state)
+    await receive({ message: { text: "来收米" } })
+    const mute = vi.mocked(Moderation.mute).mock.calls[0]?.[3]
+    expect(Math.round((mute?.secondsFromNow ?? 0) / 86_400)).toBe(days)
   })
 
   it("keeps the previous card decidable when the new one cannot be delivered", async () => {
@@ -157,6 +235,54 @@ describe("campaign quarantine", () => {
     expect(mutations.markCurrentReview).not.toHaveBeenCalled()
     expect(tgLogger.supersedeActionRequired).not.toHaveBeenCalled()
     expect(moderationItems.open).not.toHaveBeenCalled()
+  })
+
+  it("keeps the level of a mute whose card cannot be delivered", async () => {
+    let open: CampaignOpenReview = { cardMessageId: 60, attempts: 1, firstAttemptAt: 1000, suspicion: "medium" }
+    mutations.openReview.mockImplementation(async () => open)
+    mutations.updateOpenReview.mockImplementation(async (_chatId, review) => {
+      open = review
+    })
+    const lastMute = () => vi.mocked(Moderation.mute).mock.calls.at(-1)?.[3]?.raw
+
+    tgLogger.actionRequired.mockResolvedValueOnce(null)
+    await receive({ edited_message: { text: "来收米", edit_date: nowSeconds() } })
+    expect(lastMute()).toBe("2h")
+    expect(open).toEqual({ cardMessageId: 60, attempts: 2, firstAttemptAt: 1000, suspicion: "medium" })
+
+    vi.mocked(campaignSpamReputation.inspectAndRecord).mockResolvedValueOnce({
+      ...EMPTY_CAMPAIGN_REPUTATION,
+      freshUser: true,
+    })
+    tgLogger.actionRequired.mockResolvedValueOnce(null)
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBe("2d")
+    // The delivered card stays the current one, in Telegram and in the dashboard.
+    expect(open).toEqual({ cardMessageId: 60, attempts: 3, firstAttemptAt: 1000, suspicion: "high" })
+    expect(mutations.markCurrentReview).not.toHaveBeenCalled()
+    expect(moderationItems.open).not.toHaveBeenCalled()
+
+    // A milder message, sent together with the previous one or after its mute, does not shorten the mute.
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBe("2d")
+    expect(lastCard()).toContain("High suspicion")
+    expect(lastCard()).toContain("Attempt 4")
+    expect(moderationItems.open.mock.calls[0]?.[0].review).toMatchObject({ suspicion: "high", attempts: 4 })
+    expect(tgLogger.supersedeActionRequired).toHaveBeenCalledExactlyOnceWith(60, 71)
+  })
+
+  it("treats the first message after a reviewed join as a first attempt and retires the join card", async () => {
+    mutations.openReview.mockResolvedValue({ cardMessageId: 60, attempts: 0, firstAttemptAt: 1000 })
+    await receive({ message: { text: "来收米" } })
+
+    expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("15m")
+    expect(lastCard()).not.toContain("Attempt")
+    expect(mutations.markCurrentReview).toHaveBeenCalledWith(
+      chat.id,
+      expect.any(String),
+      expect.objectContaining({ attempts: 1, suspicion: "medium" })
+    )
+    expect(tgLogger.supersedeActionRequired).toHaveBeenCalledWith(60, 71)
   })
 
   it.each([
