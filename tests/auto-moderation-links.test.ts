@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { AutoModerationStack } from "@/middlewares/auto-moderation-stack"
 import { Moderation } from "@/modules/moderation"
 import type { TelemetryContextFlavor } from "@/modules/telemetry"
+import { redis } from "@/redis"
 import type { Context } from "@/utils/types"
 
 // Nobody holds IdP permissions or grants, and only one invite link is ours.
@@ -23,7 +24,7 @@ const backend = vi.hoisted(() => ({
 vi.mock("@/env", () => ({ env: { BOT_TOKEN: "test-token" } }))
 vi.mock("@/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
 vi.mock("@/backend", () => ({ serviceBackend: backend, backendFor: () => backend }))
-vi.mock("@/redis", () => ({ redis: { rPush: vi.fn().mockResolvedValue(1), expire: vi.fn(), lRange: vi.fn() } }))
+vi.mock("@/redis", () => ({ redis: { eval: vi.fn().mockResolvedValue(1), lRange: vi.fn() } }))
 vi.mock("@/modules", () => ({ modules: { get: () => ({ grants: vi.fn() }) } }))
 vi.mock("@/modules/moderation", () => ({
   Moderation: { mute: vi.fn(), multiChatSpam: vi.fn() },
@@ -124,5 +125,33 @@ describe("auto-moderation link handler", () => {
 
     await run(context("message", "ciao https://ｔ.me/+SpamCode a tutti"))
     expect(Moderation.mute).toHaveBeenCalledOnce()
+  })
+})
+
+describe("auto-moderation multichat spam handler", () => {
+  it("lets a long message through when Redis is away, instead of failing its update", async () => {
+    vi.mocked(redis.eval).mockRejectedValueOnce(new Error("The client is offline"))
+    await expect(run(context("message", "word ".repeat(100)))).resolves.toBeUndefined()
+    expect(redis.eval).toHaveBeenCalledOnce()
+    expect(redis.lRange).not.toHaveBeenCalled()
+    expect(Moderation.multiChatSpam).not.toHaveBeenCalled()
+  })
+
+  it("saves a message together with the expiry of the recent ones", async () => {
+    await run(context("message", "word ".repeat(100)))
+    expect(redis.eval).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/rpush[\s\S]*expire/), {
+      keys: ["moderation:multichatspam:42"],
+      arguments: [expect.stringMatching(/\|-1001\|10$/), "60"],
+    })
+  })
+
+  it("compares a message with the recent ones once there are three", async () => {
+    vi.mocked(redis.lRange).mockResolvedValueOnce([])
+    vi.mocked(redis.eval).mockResolvedValueOnce(2)
+    await run(context("message", "word ".repeat(100)))
+    expect(redis.lRange).not.toHaveBeenCalled()
+    vi.mocked(redis.eval).mockResolvedValueOnce(3)
+    await run(context("message", "word ".repeat(100)))
+    expect(redis.lRange).toHaveBeenCalledExactlyOnceWith("moderation:multichatspam:42", 0, -2)
   })
 })
