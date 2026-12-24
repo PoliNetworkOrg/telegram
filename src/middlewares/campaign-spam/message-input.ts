@@ -33,7 +33,7 @@ function inlineKeyboardSignals(message: Message): { buttonUrls: string[]; hasInl
   }
 }
 
-/** Extracts every campaign-relevant Telegram payload without retaining the raw message. */
+/** Extracts every campaign-relevant Telegram payload. */
 export function campaignMessageInput(message: Message): CampaignMessageInput {
   const content =
     "text" in message && message.text

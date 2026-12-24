@@ -1,5 +1,6 @@
-import type { Context } from "grammy"
+import { type Context, GrammyError } from "grammy"
 import type { Message, User } from "grammy/types"
+import { logger } from "@/logger"
 import { modules } from "@/modules"
 import type { MaybePromise, PartialMessage } from "./types"
 import { wait } from "./wait"
@@ -73,5 +74,10 @@ export async function ephemeral(ctx: Context, ...args: ReplyParams): Promise<Mes
       }
     : other
 
-  return await ctx.reply(msg, options, signal).catch(() => null)
+  return await ctx.reply(msg, options, signal).catch((error: unknown) => {
+    // the description only: a GrammyError also carries the message
+    const reason = error instanceof GrammyError ? error.description : error instanceof Error ? error.name : "unknown"
+    logger.warn({ reason, chatId: ctx.chat?.id }, "Could not send an ephemeral message")
+    return null
+  })
 }
