@@ -1,10 +1,9 @@
 import type { Filter } from "grammy"
 import type { Message } from "grammy/types"
 import ssdeep from "ssdeep.js"
-import { api } from "@/backend"
 import { logger } from "@/logger"
 import { modules } from "@/modules"
-import { Moderation } from "@/modules/moderation"
+import { automaticModerator, Moderation } from "@/modules/moderation"
 import { measureForkDuration, type TelemetryContextFlavor, TrackedMiddleware } from "@/modules/telemetry"
 import { redis } from "@/redis"
 // import { defer } from "@/utils/deferred-middleware"
@@ -13,10 +12,21 @@ import { fmt, fmtUser } from "@/utils/format"
 import { createFakeMessage, ephemeral, getText } from "@/utils/messages"
 import { throttle } from "@/utils/throttle"
 import type { Context } from "@/utils/types"
+import { inspectMessageTrust } from "../message-trust"
 import { MessageUserStorage } from "../message-user-storage"
 // import { AIModeration } from "./ai-moderation"
-import { MULTI_CHAT_SPAM, NON_LATIN } from "./constants"
+import { MULTI_CHAT_SPAM } from "./constants"
 import { checkForAllowedLinks } from "./functions"
+
+/**
+ * Adds a message to the recent ones of its author and renews their expiry, together: a connection lost in between would
+ * leave a list that never expires. Not a `multi()`, which waits for Redis to come back instead of failing at once.
+ */
+const REMEMBER_MESSAGE_SCRIPT = `
+local length = redis.call("rpush", KEYS[1], ARGV[1])
+redis.call("expire", KEYS[1], ARGV[2])
+return length
+`
 
 export type WhitelistType = {
   role: "creator" | "admin" | "user"
@@ -26,6 +36,11 @@ type ModerationFlavor<C extends Context> = C & {
   whitelisted?: WhitelistType
 }
 type ModerationContext<C extends Context> = Filter<ModerationFlavor<C>, "message" | "edited_message">
+
+// grammY expands "::url" to message and channel_post only, so edits must be listed explicitly:
+// otherwise a message can be edited to add a forbidden link after it passed the check (#105)
+type LinkQuery = "::url" | "::text_link" | "edited_message::url" | "edited_message::text_link"
+const LINK_QUERIES: LinkQuery[] = ["::url", "::text_link", "edited_message::url", "edited_message::text_link"]
 
 const debouncedError = throttle((error: unknown, msg: string) => {
   logger.error({ error }, msg)
@@ -43,7 +58,6 @@ const debouncedError = throttle((error: unknown, msg: string) => {
  * - [x] Harmful content handler
  * - [x] Multichat spam handler for similar messages
  * - [x] Avoid deletion for messages explicitly allowed by Direttivo or from privileged users
- * - [x] handle non-latin characters
  */
 export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> extends TrackedMiddleware<
   ModerationFlavor<C>
@@ -70,17 +84,10 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
 
     // register all middlewares
     filtered
-      .on(["::url", "::text_link"])
+      .on(LINK_QUERIES)
       .fork()
       .use(measureForkDuration("auto_moderation_link_duration"))
       .use((ctx) => this.linkHandler(ctx))
-    // AI takes too long to measure, completely defer it to avoid blocking the main stack, and just log any errors
-    // filtered.fork().use(defer((ctx) => this.harmfulContentHandler(ctx)))
-    filtered
-      .on([":text", ":caption"])
-      .fork()
-      .use(measureForkDuration("auto_moderation_nonlatin_duration"))
-      .use((ctx) => this.nonLatinHandler(ctx))
     filtered
       .on(["message:text", "message:media"])
       .fork()
@@ -100,33 +107,25 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
    * @returns WT {@link WhitelistType} if there is a whitelisted user, `null` otherwise
    */
   private async isWhitelisted(ctx: ModerationContext<C>): Promise<WhitelistType | null> {
-    try {
-      const { status } = await ctx.getAuthor()
-      if (status === "creator") return { role: "creator" }
-      if (status === "administrator") return { role: "admin" }
-
-      const isAdmin = await api.tg.permissions.checkGroup.query({ userId: ctx.from.id, groupId: ctx.chatId })
-      if (isAdmin) return { role: "admin" }
-
-      const grant = await api.tg.grants.checkUser.query({ userId: ctx.from.id })
-      if (grant.isGranted) return { role: "user" }
-    } catch (e) {
-      debouncedError(e, "Error checking whitelist status in auto-moderation")
+    const trust = await inspectMessageTrust(ctx)
+    if (trust.status === "unavailable") {
+      debouncedError(trust.error, "Error checking whitelist status in auto-moderation")
+      return null
     }
-
-    return null
+    return trust.status === "trusted" ? { role: trust.role } : null
   }
 
   /**
    * Handles messages containing links.
    * If a link is not allowed, mutes the user for 1 minute and deletes the message.
    */
-  private async linkHandler(ctx: Filter<ModerationContext<C>, "::url" | "::text_link">) {
+  private async linkHandler(ctx: Filter<ModerationContext<C>, LinkQuery>) {
     const message = ctx.msg
-    // extract all links from the message, might be inside entities, or inside the message text body
+    // extract all links from the message, might be inside entities, or inside the message text body.
+    // `url` entities are part of the text, but on their own they are read whole, as Telegram opens them
     const links = ctx
-      .entities("text_link")
-      .map((e) => e.url)
+      .entities(["text_link", "url"])
+      .map((e) => (e.type === "text_link" ? e.url : e.text))
       .concat([getText(message).text])
 
     const allowed = await checkForAllowedLinks(links)
@@ -149,112 +148,22 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
     const res = await Moderation.mute(
       ctx.from,
       ctx.chat,
-      ctx.me,
+      automaticModerator(ctx.me),
       duration.zod.parse("1m"), // 1 minute
       [message],
       "Shared link not allowed"
     )
 
     void ephemeral(
-      ctx.reply(
-        res.isOk()
-          ? fmt(({ b }) => [
-              b`${fmtUser(ctx.from)}`,
-              "The link you shared is not allowed.",
-              "Please refrain from sharing links that could be considered spam",
-            ])
-          : res.error.fmtError
-      )
+      ctx,
+      res.isOk()
+        ? fmt(({ b }) => [
+            b`${fmtUser(ctx.from)}`,
+            "The link you shared is not allowed.",
+            "Please refrain from sharing links that could be considered spam",
+          ])
+        : res.error.fmtError
     )
-  }
-
-  // /**
-  //  * Checks messages for harmful content using AI moderation.
-  //  * If harmful content is detected, mutes the user and deletes the message.
-  //  */
-  // private async harmfulContentHandler(ctx: ModerationContext<C>) {
-  //   const message = ctx.msg
-  //   const flaggedCategories = await this.aiModeration.checkForHarmfulContent(ctx)
-
-  //   if (flaggedCategories.length > 0) {
-  //     const reasons = flaggedCategories.map((cat) => ` - ${cat.category} (${(cat.score * 100).toFixed(1)}%)`).join("\n")
-
-  //     if (flaggedCategories.some((cat) => cat.aboveThreshold)) {
-  //       if (ctx.whitelisted) {
-  //         // log the action but do not mute
-  //         if (ctx.whitelisted.role === "user")
-  //           await modules.get("tgLogger").grants({
-  //             action: "USAGE",
-  //             from: ctx.from,
-  //             chat: ctx.chat,
-  //             message,
-  //           })
-  //       } else {
-  //         // above threshold, mute user and delete the message
-  //         const res = await Moderation.mute(
-  //           ctx.from,
-  //           ctx.chat,
-  //           ctx.me,
-  //           duration.zod.parse("1d"),
-  //           [message],
-  //           `Automatic moderation detected harmful content\n${reasons}`
-  //         )
-
-  //         void ephemeral(
-  //           ctx.reply(
-  //             res.isOk()
-  //               ? fmt(({ i, b }) => [
-  //                   b`⚠️ Message from ${fmtUser(ctx.from)} was deleted automatically due to harmful content.`,
-  //                   i`If you think this is a mistake, please contact the group administrators.`,
-  //                 ])
-  //               : res.error.fmtError
-  //           )
-  //         )
-  //       }
-  //     } else {
-  //       // no flagged category is above the threshold, still log it for manual review
-  //       await modules.get("tgLogger").moderationAction({
-  //         action: "SILENT",
-  //         from: ctx.me,
-  //         chat: ctx.chat,
-  //         target: ctx.from,
-  //         reason: `Message flagged for moderation: \n${reasons}`,
-  //       })
-  //     }
-  //   }
-  // }
-
-  /**
-   * Handles messages containing a high percentage of non-latin characters to avoid most spam bots.
-   * If the percentage of non-latin characters is too high, mutes the user for 10 minutes and deletes the message.
-   */
-  private async nonLatinHandler(ctx: Filter<ModerationContext<C>, ":text" | ":caption">) {
-    const text = ctx.msg.caption ?? ctx.msg.text
-    const match = text.match(NON_LATIN.REGEX)
-
-    // 1. there are non latin characters
-    // 2. there are more than LENGTH_THR non-latin characters
-    // 3. the percentage of non-latin characters after the LENGTH_THR is more than PERCENTAGE_THR
-    // that should catch messages respecting this inequality: 0.2y + 8 < x ≤ y
-    // with x = number of non-latin characters, y = total length of the message
-    // longer messages can have more non-latin characters, but less in percentage
-    if (match && (match.length - NON_LATIN.LENGTH_THR) / text.length > NON_LATIN.PERCENTAGE_THR) {
-      // just delete the message and mute the user for 10 minutes
-      const res = await Moderation.mute(
-        ctx.from,
-        ctx.chat,
-        ctx.me,
-        duration.zod.parse(NON_LATIN.MUTE_DURATION),
-        [ctx.msg],
-        "Message contains non-latin characters"
-      )
-      if (res.isErr()) {
-        logger.error(
-          { from: ctx.from, chat: ctx.chat, messageId: ctx.msg.message_id },
-          "AUTOMOD: nonLatinHandler - Cannot mute"
-        )
-      }
-    }
   }
 
   /**
@@ -267,12 +176,20 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
     if (text.length < MULTI_CHAT_SPAM.LENGTH_THR) return // skip because too short
     const key = `moderation:multichatspam:${ctx.from.id}` // the key is unique for each user
     const hash = ssdeep.digest(text) // hash to compute message similarity
-    const res = await redis.rPush(key, `${hash}|${ctx.chat.id}|${ctx.message.message_id}`) // push the message data to the redis list
-    await redis.expire(key, MULTI_CHAT_SPAM.EXPIRY) // seconds expiry, refreshed with each message
+    let range: string[] = []
+    try {
+      const length = await redis.eval(REMEMBER_MESSAGE_SCRIPT, {
+        keys: [key],
+        arguments: [`${hash}|${ctx.chat.id}|${ctx.message.message_id}`, String(MULTI_CHAT_SPAM.EXPIRY)],
+      })
+      // triggered when more than 3 messages have been sent within EXPIRY seconds of each other
+      if (Number(length) >= 3) range = await redis.lRange(key, 0, -2) // get all but the last
+    } catch (error) {
+      debouncedError(error, "Multichat spam check skipped, Redis is unavailable")
+      return
+    }
 
-    // triggered when more than 3 messages have been sent within EXPIRY seconds of each other
-    if (res >= 3) {
-      const range = await redis.lRange(key, 0, -2) // get all but the last
+    if (range.length > 0) {
       const similarMessages: Message[] = await Promise.all(
         range
           .map((r) => r.split("|"))
@@ -301,15 +218,14 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
       }
 
       void ephemeral(
-        ctx.reply(
-          fmt(
-            ({ i, b, n }) => [
-              i`Message for ${fmtUser(ctx.from)}.`,
-              b`⚠️ Your message was detected as potential spam and has been deleted.`,
-              n`Please avoid sending similar messages to multiple groups/topics in a short period of time. Try again in 5 minutes.`,
-            ],
-            { sep: "\n" }
-          )
+        ctx,
+        fmt(
+          ({ i, b, n }) => [
+            i`Message for ${fmtUser(ctx.from)}.`,
+            b`⚠️ Your message was detected as potential spam and has been deleted.`,
+            n`Please avoid sending similar messages to multiple groups/topics in a short period of time. Try again in 5 minutes.`,
+          ],
+          { sep: "\n" }
         )
       )
     }

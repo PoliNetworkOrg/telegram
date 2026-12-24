@@ -1,12 +1,7 @@
 {
   "entryPointStrategy": "expand",
-  "entryPoints": [
-    "src"
-  ],
-  "plugin": [
-    "typedoc-plugin-markdown",
-    "typedoc-docusaurus-theme",
-  ],
+  "entryPoints": ["src"],
+  "plugin": ["typedoc-plugin-markdown", "typedoc-docusaurus-theme"],
   "fileExtension": ".mdx",
   "sanitizeComments": true,
   "cleanOutputDir": true,
