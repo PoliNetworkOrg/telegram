@@ -3,7 +3,7 @@ import { type ConnectionOptions, FlowProducer, type Job, Queue, Worker } from "b
 import { env } from "@/env"
 import { Module } from "@/lib/modules"
 import { logger } from "@/logger"
-import { redis } from "@/redis"
+import { connectionLost, redis } from "@/redis"
 import { serialize } from "@/utils/serialize"
 import { throttleAsyncByKey } from "@/utils/throttle"
 import type { ModuleShared } from "@/utils/types"
@@ -49,6 +49,10 @@ const connection: ConnectionOptions = {
   username: env.REDIS_USERNAME,
   password: env.REDIS_PASSWORD,
 }
+
+// Commands and buttons wait for these connections. By default a call made while Redis is away takes minutes to fail,
+// holding its chat and the shutdown of the bot; the workers' connections must keep waiting instead.
+const producerConnection: ConnectionOptions = { ...connection, enableOfflineQueue: false }
 
 /**
  * # BanAll Queue
@@ -101,15 +105,15 @@ export class BanAllQueue extends Module<ModuleShared> {
   )
 
   /** queue for the orchestrator, each ban_all command is a job in this queue */
-  private orchestrateQueue = new Queue<BanAllJob>(CONFIG.ORCHESTRATOR_QUEUE, { connection })
+  private orchestrateQueue = new Queue<BanAllJob>(CONFIG.ORCHESTRATOR_QUEUE, { connection: producerConnection })
 
   /** queue used to inspect executor backlog before accepting another flow */
-  private execQueue = new Queue<BanJob>(CONFIG.EXECUTOR_QUEUE, { connection })
+  private execQueue = new Queue<BanJob>(CONFIG.EXECUTOR_QUEUE, { connection: producerConnection })
 
   private latestOperations = new LatestBanAllStore(redis)
 
   /** Flow producer to create parent/child job batch in a single ban_all command */
-  private flowProducer = new FlowProducer({ connection })
+  private flowProducer = new FlowProducer({ connection: producerConnection })
 
   constructor() {
     super()
@@ -299,16 +303,18 @@ export class BanAllQueue extends Module<ModuleShared> {
   }
 
   /**
-   * Gracefully close all the queues and workers
+   * Gracefully close all the queues and workers, unless Redis is away: BullMQ would wait for it to come back. Leaving
+   * them open is then as safe as a crash, the jobs still running are picked up at the next start.
    */
   override async stop() {
     this.workerRecovery.abort()
-    await Promise.all([
+    const closed = Promise.allSettled([
       this.executor.close(),
       this.orchestrator.close(),
       this.execQueue.close(),
       this.orchestrateQueue.close(),
       this.flowProducer.close(),
     ])
+    await Promise.race([closed, connectionLost()])
   }
 }

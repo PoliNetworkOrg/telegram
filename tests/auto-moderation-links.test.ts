@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { AutoModerationStack } from "@/middlewares/auto-moderation-stack"
 import { Moderation } from "@/modules/moderation"
 import type { TelemetryContextFlavor } from "@/modules/telemetry"
+import { redis } from "@/redis"
 import type { Context } from "@/utils/types"
 
 // Nobody holds IdP permissions or grants.
@@ -106,5 +107,14 @@ describe("auto-moderation link handler", () => {
     await run(context("edited_message", `look at ${BANNED}`, "administrator"))
 
     expect(Moderation.mute).not.toHaveBeenCalled()
+  })
+})
+
+describe("auto-moderation multichat spam handler", () => {
+  it("lets a long message through when Redis is away, instead of failing its update", async () => {
+    vi.mocked(redis.rPush).mockRejectedValueOnce(new Error("The client is offline"))
+    await expect(run(context("message", "word ".repeat(100)))).resolves.toBeUndefined()
+    expect(redis.rPush).toHaveBeenCalledOnce()
+    expect(Moderation.multiChatSpam).not.toHaveBeenCalled()
   })
 })

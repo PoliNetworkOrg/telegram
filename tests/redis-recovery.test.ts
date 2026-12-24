@@ -35,6 +35,7 @@ vi.mock("redis", async (importOriginal) => {
 let server: Server
 let sockets: Set<Socket>
 let client: typeof import("@/redis")["redis"] | undefined
+let answering: boolean
 
 async function listen(port = 0) {
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve))
@@ -48,6 +49,18 @@ async function stopServer() {
   if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()))
 }
 
+async function waitUntilReady() {
+  await vi.waitFor(() => expect(client?.isReady).toBe(true))
+}
+
+/** Fails instead of hanging when the promise does not settle quickly. */
+function soon<T>(promise: Promise<T>): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Still pending")), 500)),
+  ])
+}
+
 async function waitForRetry(attempt: number) {
   await vi.waitFor(() => {
     expect(fixtures.logger.debug).toHaveBeenCalledWith(`[REDIS] reconnect retry #${attempt}`)
@@ -58,13 +71,14 @@ beforeEach(() => {
   vi.resetModules()
   vi.clearAllMocks()
   sockets = new Set()
+  answering = true
   server = createServer((socket) => {
     sockets.add(socket)
     socket.on("close", () => sockets.delete(socket))
     let request = ""
     socket.on("data", (chunk) => {
       request += chunk.toString()
-      if (request.endsWith("$5\r\nentry\r\n")) {
+      if (answering && request.endsWith("$5\r\nentry\r\n")) {
         socket.write(":1\r\n")
         request = ""
       }
@@ -87,6 +101,7 @@ describe("Redis outage recovery", () => {
     await waitForRetry(3)
 
     await listen(port)
+    await waitUntilReady()
     await expect(client.rPush("moderation:test", "entry")).resolves.toBe(1)
     expect(client.isReady).toBe(true)
   })
@@ -95,12 +110,58 @@ describe("Redis outage recovery", () => {
     await listen()
     const port = fixtures.env.REDIS_PORT
     client = (await import("@/redis")).redis
-    await vi.waitFor(() => expect(client?.isReady).toBe(true))
+    await waitUntilReady()
     await stopServer()
     await waitForRetry(5)
 
     await listen(port)
+    await waitUntilReady()
     await expect(client.rPush("moderation:test", "entry")).resolves.toBe(1)
     expect(client.isReady).toBe(true)
+  })
+
+  it("rejects a command at once during an outage, then runs the next one after it", async () => {
+    await listen()
+    const port = fixtures.env.REDIS_PORT
+    client = (await import("@/redis")).redis
+    // Before the first connection too: nothing may wait for a Redis that is not there yet.
+    await expect(soon(client.rPush("moderation:test", "entry"))).rejects.toThrow("The client is offline")
+    await waitUntilReady()
+    await stopServer()
+    await waitForRetry(5)
+    await expect(soon(client.rPush("moderation:test", "entry"))).rejects.toThrow("The client is offline")
+
+    await listen(port)
+    await waitUntilReady()
+    await expect(client.rPush("moderation:test", "entry")).resolves.toBe(1)
+  })
+
+  it("rejects the commands without an answer when the connection drops", async () => {
+    await listen()
+    answering = false
+    const { redis, connectionLost } = await import("@/redis")
+    client = redis
+    await waitUntilReady()
+    const lost = connectionLost()
+    const command = expect(soon(client.rPush("moderation:test", "entry"))).rejects.toThrow("Socket closed")
+    await vi.waitFor(() => expect(sockets.size).toBe(1))
+    await stopServer()
+    await command
+    await soon(lost)
+  })
+
+  it("disconnects at once during an outage and stops retrying", async () => {
+    await listen()
+    const { redis, connectionLost } = await import("@/redis")
+    client = redis
+    await waitUntilReady()
+    await stopServer()
+    await waitForRetry(3)
+    await soon(connectionLost())
+    await soon(client.disconnect())
+    expect(client.isOpen).toBe(false)
+    fixtures.logger.debug.mockClear()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(fixtures.logger.debug.mock.calls.length).toBeLessThanOrEqual(1)
   })
 })

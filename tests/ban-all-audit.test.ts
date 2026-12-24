@@ -10,6 +10,8 @@ const state = vi.hoisted(() => ({
   getGroups: vi.fn(),
   latest: new Map<string, Record<string, string>>(),
   workers: new Map<string, (job: unknown) => Promise<unknown>>(),
+  close: vi.fn(),
+  connectionLost: vi.fn(),
 }))
 vi.mock("bullmq", () => ({
   Worker: class {
@@ -17,9 +19,11 @@ vi.mock("bullmq", () => ({
       state.workers.set(name, processor)
     }
     on() {}
+    close = state.close
   },
   Queue: class {
     on() {}
+    close = state.close
     getJob = state.getJob
     getJobs = state.getJobs
     async getJobCountByTypes() {
@@ -28,10 +32,12 @@ vi.mock("bullmq", () => ({
   },
   FlowProducer: class {
     on() {}
+    close = state.close
     add = state.add
   },
 }))
 vi.mock("@/redis", () => ({
+  connectionLost: state.connectionLost,
   redis: {
     hGetAll: async (key: string) => state.latest.get(key) ?? {},
     // Mirrors the store's script: a later operation is never overwritten.
@@ -115,6 +121,29 @@ describe("ban-all enqueue audit recovery", () => {
       updateProgress: vi.fn(async () => undefined),
     })
     expect(state.audit.mock.calls[1]).toEqual(state.audit.mock.calls[0])
+  })
+})
+
+describe("ban-all shutdown", () => {
+  const never = new Promise<void>(() => {})
+
+  it("does not wait for BullMQ to close while Redis is away", async () => {
+    state.close.mockReturnValue(never)
+    state.connectionLost.mockResolvedValue(undefined)
+    await expect(new BanAllQueue().stop()).resolves.toBeUndefined()
+    expect(state.close).toHaveBeenCalledTimes(5)
+  })
+
+  it("waits for the running jobs while Redis is there", async () => {
+    const closing = Promise.withResolvers<void>()
+    state.close.mockReturnValue(closing.promise)
+    state.connectionLost.mockReturnValue(never)
+    const stopped = vi.fn()
+    const stop = new BanAllQueue().stop().then(stopped)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(stopped).not.toHaveBeenCalled()
+    closing.resolve()
+    await stop
   })
 })
 

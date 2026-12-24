@@ -165,12 +165,18 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
     if (text.length < MULTI_CHAT_SPAM.LENGTH_THR) return // skip because too short
     const key = `moderation:multichatspam:${ctx.from.id}` // the key is unique for each user
     const hash = ssdeep.digest(text) // hash to compute message similarity
-    const res = await redis.rPush(key, `${hash}|${ctx.chat.id}|${ctx.message.message_id}`) // push the message data to the redis list
-    await redis.expire(key, MULTI_CHAT_SPAM.EXPIRY) // seconds expiry, refreshed with each message
+    let range: string[] = []
+    try {
+      const res = await redis.rPush(key, `${hash}|${ctx.chat.id}|${ctx.message.message_id}`) // push the message data to the redis list
+      await redis.expire(key, MULTI_CHAT_SPAM.EXPIRY) // seconds expiry, refreshed with each message
+      // triggered when more than 3 messages have been sent within EXPIRY seconds of each other
+      if (res >= 3) range = await redis.lRange(key, 0, -2) // get all but the last
+    } catch (error) {
+      debouncedError(error, "Multichat spam check skipped, Redis is unavailable")
+      return
+    }
 
-    // triggered when more than 3 messages have been sent within EXPIRY seconds of each other
-    if (res >= 3) {
-      const range = await redis.lRange(key, 0, -2) // get all but the last
+    if (range.length > 0) {
       const similarMessages: Message[] = await Promise.all(
         range
           .map((r) => r.split("|"))
