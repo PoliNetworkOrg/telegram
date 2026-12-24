@@ -1,3 +1,4 @@
+import type { Worker } from "bullmq"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { runWorkerWithRecovery } from "@/utils/worker-recovery"
 
@@ -10,6 +11,7 @@ function fixture() {
     isRunning: vi.fn(() => false),
     isPaused: vi.fn(() => false),
     closing: undefined as Promise<void> | undefined,
+    opts: { skipStalledCheck: false } as Worker["opts"],
   }
 }
 
@@ -30,6 +32,21 @@ describe("worker recovery", () => {
     expect(onError).toHaveBeenCalledWith(failure)
     expect(processed).toHaveBeenCalledOnce()
     expect(worker.run).toHaveBeenCalledTimes(2)
+  })
+
+  it("leaves the stalled-job check of the first run alone instead of adding one at each restart", async () => {
+    const worker = fixture()
+    const skipped: unknown[] = []
+    worker.run
+      .mockImplementationOnce(async () => {
+        skipped.push(worker.opts.skipStalledCheck)
+        throw new Error("Connection is closed")
+      })
+      .mockImplementationOnce(async () => void skipped.push(worker.opts.skipStalledCheck))
+    const task = runWorkerWithRecovery(worker, new AbortController().signal, vi.fn())
+    await vi.advanceTimersByTimeAsync(1000)
+    await task
+    expect(skipped).toEqual([false, true])
   })
 
   it("cancels a pending restart when the module stops", async () => {

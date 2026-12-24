@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises"
 import type { Worker } from "bullmq"
 
-type RecoverableWorker = Pick<Worker, "run" | "isRunning" | "isPaused" | "closing">
+type RecoverableWorker = Pick<Worker, "run" | "isRunning" | "isPaused" | "closing" | "opts">
 
 /** Restart an unexpectedly failed worker loop; respect deliberate shutdown and pause. */
 export async function runWorkerWithRecovery(
@@ -15,6 +15,8 @@ export async function runWorkerWithRecovery(
       return
     } catch (error) {
       onError(error)
+      // The stalled-job check started by the first run outlives it: without this, each restart would add another one.
+      worker.opts.skipStalledCheck = true
     }
 
     if (signal.aborted || worker.closing || worker.isPaused()) return
