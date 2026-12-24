@@ -8,8 +8,17 @@ import { Moderation } from "@/modules/moderation"
 import type { TelemetryContextFlavor } from "@/modules/telemetry"
 import type { Context } from "@/utils/types"
 
-// Nobody holds IdP permissions or grants.
-const backend = vi.hoisted(() => ({ tg: { access: { resolve: { query: async () => ({}) } } } }))
+// Nobody holds IdP permissions or grants, and only one invite link is ours.
+const backend = vi.hoisted(() => ({
+  tg: {
+    access: { resolve: { query: async () => ({}) } },
+    groups: {
+      getByInviteLink: {
+        query: async ({ inviteLink }: { inviteLink: string }) => (inviteLink === "https://t.me/+OurCode" ? {} : null),
+      },
+    },
+  },
+}))
 
 vi.mock("@/env", () => ({ env: { BOT_TOKEN: "test-token" } }))
 vi.mock("@/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
@@ -54,7 +63,7 @@ function context(kind: "message" | "edited_message", text: string, status: ChatM
     from: user,
     text,
     entities: text.includes("https://")
-      ? [{ type: "url" as const, offset: text.indexOf("https://"), length: BANNED.length }]
+      ? [{ type: "url" as const, offset: text.indexOf("https://"), length: text.match(/https:\S+/)?.[0].length ?? 0 }]
       : [],
   }
   const update: Update =
@@ -106,5 +115,14 @@ describe("auto-moderation link handler", () => {
     await run(context("edited_message", `look at ${BANNED}`, "administrator"))
 
     expect(Moderation.mute).not.toHaveBeenCalled()
+  })
+
+  // a browser reads the full-width `ｔ` as `t`, and so does Telegram, which makes this link clickable
+  it("reads a link in the text as Telegram opens it", async () => {
+    await run(context("message", "ciao https://ｔ.me/+OurCode a tutti"))
+    expect(Moderation.mute).not.toHaveBeenCalled()
+
+    await run(context("message", "ciao https://ｔ.me/+SpamCode a tutti"))
+    expect(Moderation.mute).toHaveBeenCalledOnce()
   })
 })

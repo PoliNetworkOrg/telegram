@@ -111,10 +111,11 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
    */
   private async linkHandler(ctx: Filter<ModerationContext<C>, LinkQuery>) {
     const message = ctx.msg
-    // extract all links from the message, might be inside entities, or inside the message text body
+    // extract all links from the message, might be inside entities, or inside the message text body.
+    // `url` entities are part of the text, but on their own they are read whole, as Telegram opens them
     const links = ctx
-      .entities("text_link")
-      .map((e) => e.url)
+      .entities(["text_link", "url"])
+      .map((e) => (e.type === "text_link" ? e.url : e.text))
       .concat([getText(message).text])
 
     const allowed = await checkForAllowedLinks(links)
