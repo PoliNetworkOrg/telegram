@@ -13,7 +13,7 @@ import type { Message } from "grammy/types"
 import type { Result } from "neverthrow"
 import { err, ok } from "neverthrow"
 import z from "zod"
-import { isFromGroupChat, isFromPrivateChat } from "@/utils/chat"
+import { explicitReply, isFromGroupChat, isFromPrivateChat } from "@/utils/chat"
 import { fmt } from "@/utils/format"
 import { ephemeral } from "@/utils/messages"
 import type { CommandsCollection } from "./collection"
@@ -185,10 +185,11 @@ export class ManagedCommands<
     msg: Message,
     cmd: Command<CommandArgs, R, CommandScope, Context, TAccess>
   ): Result<RepliedTo<R>, string> {
-    if (cmd.reply === "required" && !msg.reply_to_message) {
+    const repliedTo = explicitReply(msg)
+    if (cmd.reply === "required" && !repliedTo) {
       return err("This command requires a reply")
     }
-    return ok((msg.reply_to_message ?? null) as RepliedTo<R>)
+    return ok((repliedTo ?? null) as RepliedTo<R>)
   }
 
   /**
