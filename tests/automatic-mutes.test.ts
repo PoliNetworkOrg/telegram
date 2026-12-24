@@ -319,6 +319,19 @@ describe("a longer limit that lets the account write text", () => {
     )
   })
 
+  it("keeps a longer member limit while the group is closed to everyone", async () => {
+    allowToAll()
+    telegram.statuses.set(chat.id, textOnly(0))
+    await MULTICHAT.send()
+
+    expect(inForce()).toEqual(textOnly(0))
+    expect(mocks.moderationAction.mock.calls[0]?.[0].kept).toContainEqual({
+      chatId: chat.id,
+      kind: "limit",
+      until: null,
+    })
+  })
+
   it("is compared with what the group denies at that moment", async () => {
     telegram.statuses.set(chat.id, noPolls(0))
     await USERNAME.send()
@@ -393,6 +406,16 @@ describe("a campaign mute over a limit that lets the account write text", () => 
     telegram.statuses.set(chat.id, textOnly(now() + 5 * MINUTE))
     await CAMPAIGN.send()
     expectMutedFor(CAMPAIGN.seconds)
+  })
+
+  it("follows the level when a partial limit cannot be confirmed against group permissions", async () => {
+    denyToAll("can_send_polls")
+    telegram.getChat.mockImplementationOnce(unreadable)
+    telegram.statuses.set(chat.id, noPolls(0))
+    await CAMPAIGN.send()
+
+    expectMutedFor(CAMPAIGN.seconds)
+    expect(Math.floor((review()?.mutedUntil?.getTime() ?? 0) / 1000)).toEqual(inForce()?.until_date)
   })
 
   it.each([

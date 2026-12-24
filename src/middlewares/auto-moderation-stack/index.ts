@@ -19,6 +19,16 @@ import { MessageUserStorage } from "../message-user-storage"
 import { MULTI_CHAT_SPAM } from "./constants"
 import { checkForAllowedLinks } from "./functions"
 
+/**
+ * Adds a message to the recent ones of its author and renews their expiry, together: a connection lost in between would
+ * leave a list that never expires. Not a `multi()`, which waits for Redis to come back instead of failing at once.
+ */
+const REMEMBER_MESSAGE_SCRIPT = `
+local length = redis.call("rpush", KEYS[1], ARGV[1])
+redis.call("expire", KEYS[1], ARGV[2])
+return length
+`
+
 export type WhitelistType = {
   role: "creator" | "admin" | "user"
 }
@@ -169,12 +179,20 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
     if (text.length < MULTI_CHAT_SPAM.LENGTH_THR) return // skip because too short
     const key = `moderation:multichatspam:${ctx.from.id}` // the key is unique for each user
     const hash = ssdeep.digest(text) // hash to compute message similarity
-    const res = await redis.rPush(key, `${hash}|${ctx.chat.id}|${ctx.message.message_id}`) // push the message data to the redis list
-    await redis.expire(key, MULTI_CHAT_SPAM.EXPIRY) // seconds expiry, refreshed with each message
+    let range: string[] = []
+    try {
+      const length = await redis.eval(REMEMBER_MESSAGE_SCRIPT, {
+        keys: [key],
+        arguments: [`${hash}|${ctx.chat.id}|${ctx.message.message_id}`, String(MULTI_CHAT_SPAM.EXPIRY)],
+      })
+      // triggered when more than 3 messages have been sent within EXPIRY seconds of each other
+      if (Number(length) >= 3) range = await redis.lRange(key, 0, -2) // get all but the last
+    } catch (error) {
+      debouncedError(error, "Multichat spam check skipped, Redis is unavailable")
+      return
+    }
 
-    // triggered when more than 3 messages have been sent within EXPIRY seconds of each other
-    if (res >= 3) {
-      const range = await redis.lRange(key, 0, -2) // get all but the last
+    if (range.length > 0) {
       const similarMessages: Message[] = await Promise.all(
         range
           .map((r) => r.split("|"))
