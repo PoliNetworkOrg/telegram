@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { CampaignSpamConfig } from "@/middlewares/campaign-spam/config"
 import {
   CAMPAIGN_REPUTATION_KEY_PREFIX,
@@ -524,10 +524,42 @@ describe("campaign reputation", () => {
     await reputation.releaseBanAllOperation(7, afterRelease.token)
   })
 
+  describe("operation leases over time", () => {
+    beforeEach(() => {
+      vi.useFakeTimers()
+      client = new MemoryRedis(Date.now)
+      reputation = new CampaignReputation(client, config, Date.now)
+    })
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it("last as long as the operation", async () => {
+      const claim = await reputation.claimBanAllOperation(7)
+      if (claim.status !== "claimed") throw new Error("expected BanAll claim")
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+
+      const other = new CampaignReputation(client, config, Date.now)
+      expect((await other.claimBanAllOperation(7)).status).toBe("busy")
+      expect(await reputation.completeBanAllOperation(7, claim.token)).toBe(true)
+    })
+
+    it("end within a minute when the process stops", async () => {
+      expect((await reputation.claimBanAllOperation(7)).status).toBe("claimed")
+      vi.clearAllTimers()
+
+      const restarted = new CampaignReputation(client, config, Date.now)
+      await vi.advanceTimersByTimeAsync(59_000)
+      expect((await restarted.claimBanAllOperation(7)).status).toBe("busy")
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect((await restarted.claimBanAllOperation(7)).status).toBe("claimed")
+    })
+  })
+
   it("does not let an expired lease owner complete or release a replacement operation", async () => {
     const expired = await reputation.claimBanAllOperation(7)
     if (expired.status !== "claimed") throw new Error("expected initial BanAll claim")
-    now += 301_000
+    now += 61_000
 
     const replacement = await reputation.claimBanAllOperation(7)
     if (replacement.status !== "claimed") throw new Error("expected replacement BanAll claim")

@@ -16,7 +16,8 @@ import type { CampaignMessageSuspicion } from "./suspicion"
 export const CAMPAIGN_REPUTATION_KEY_PREFIX = "moderation:campaign:v2"
 export const CAMPAIGN_REVIEW_RETENTION_SECONDS = 365 * 86_400
 const BAN_ALL_IDEMPOTENCY_RETENTION_SECONDS = 30 * 86_400
-const OPERATION_LEASE_SECONDS = 300
+/** Renewed every third of this while the operation runs, so it only limits how long a stopped process holds it. */
+const OPERATION_LEASE_SECONDS = 60
 /** Long enough for a decision or an admission in progress. The updates of the chat wait too, so it must stay short. */
 const ACTOR_OPERATION_WAIT_MS = 10_000
 const ACTOR_OPERATION_RETRY_MS = 250
