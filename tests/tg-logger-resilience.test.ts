@@ -2,8 +2,11 @@ import { GrammyError, InlineKeyboard } from "grammy"
 import type { Message } from "grammy/types"
 import { describe, expect, it, vi } from "vitest"
 import { ModuleCoordinator } from "@/lib/modules"
+import type { ModerationAction } from "@/modules/moderation/types"
 import { ScheduledDeletions } from "@/modules/scheduled-deletions"
 import { TgLogger } from "@/modules/tg-logger"
+import { duration } from "@/utils/duration"
+import { fmtDate } from "@/utils/format"
 import type { ModuleShared } from "@/utils/types"
 
 vi.hoisted(() => {
@@ -122,6 +125,59 @@ describe("TgLogger in-chat moderation notices", () => {
     const { tgLogger, sendMessage } = await setup()
     await tgLogger.moderationAction({ ...action, notifyInChat: false })
     expect(sendMessage.mock.calls.map(([chatId]) => chatId)).toEqual([-10099])
+  })
+})
+
+describe("TgLogger automatic mutes", () => {
+  const until = new Date(Date.now() + 7 * 86_400_000)
+  const bot = { id: 7, is_bot: true, first_name: "Bot", username: "test_bot" }
+  const chats = [-1001, -1002].map((id) => ({ id, type: "supergroup" as const, title: `Group ${id}` }))
+  const action = {
+    from: bot,
+    basis: "automatic" as const,
+    target: { id: 42, is_bot: false, first_name: "Target" },
+    chat: chats[0],
+    duration: duration.zod.parse("5m"),
+  }
+  async function log(props: Pick<ModerationAction, "kept"> & { action: "MUTE" | "MULTI_CHAT_SPAM" }) {
+    const topics = { actionRequired: 1, adminActions: 1, autoModeration: 1, banAll: 1 }
+    const tgLogger = new TgLogger(-10099, {
+      ...topics,
+      deletedMessages: 1,
+      exceptions: 1,
+      grants: 1,
+      groupManagement: 1,
+    })
+    const api = { getChat: async (id: number) => chats.find((chat) => chat.id === id), sendMessage: async () => ({}) }
+    const coordinator = new ModuleCoordinator(
+      { tgLogger },
+      async () => ({ api, botInfo: bot }) as unknown as ModuleShared
+    )
+    await coordinator.ready()
+    const messages = chats.map((chat) => ({ message_id: 1, date: 0, chat }) as Message)
+    return tgLogger.moderationAction({ ...action, ...props, messages })
+  }
+
+  it("announces a mute with its end only when it was applied", async () => {
+    expect(await log({ action: "MUTE", kept: [] })).toMatch(/Temp Mute.*Duration:/s)
+
+    const kept = await log({ action: "MUTE", kept: [{ chatId: -1001, kind: "mute", until }] })
+    expect(kept).toContain("Mute not needed")
+    expect(kept).toContain(`already muted until ${fmtDate(until)}`)
+    expect(kept).not.toContain("Duration:")
+
+    const limited = await log({ action: "MUTE", kept: [{ chatId: -1001, kind: "limit", until: null }] })
+    expect(limited).toContain("already limited in what it can send with no end date")
+  })
+
+  it("tells in which chats of a multichat check the mute was not needed", async () => {
+    const some = await log({ action: "MULTI_CHAT_SPAM", kept: [{ chatId: -1002, kind: "ban", until: null }] })
+    expect(some).toContain("Duration:")
+    expect(some.split("already banned")).toHaveLength(2)
+    expect(some.indexOf("already banned")).toBeGreaterThan(some.indexOf("1002"))
+
+    const kept = chats.map(({ id }) => ({ chatId: id, kind: "mute" as const, until }))
+    expect(await log({ action: "MULTI_CHAT_SPAM", kept })).not.toContain("Duration:")
   })
 })
 

@@ -16,6 +16,8 @@ const dateOf = (time: number | null | undefined) => (time ? new Date(time) : nul
 export function campaignReviewItem(id: string, review: CampaignSpamReview, evidence: CampaignReviewEvidence): NewItem {
   const { message } = evidence
   const { suspicion, reasons, topics } = describeCampaignReview(review, evidence)
+  // Without `mutedUntil` the dashboard shows no mute at all.
+  if (message && !evidence.mutedUntil) reasons.push("The account is muted with no end date")
   return {
     id,
     kind: "campaign_review",

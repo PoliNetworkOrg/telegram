@@ -130,7 +130,7 @@ beforeEach(async () => {
   mocks.redisReady = true
   mocks.failing = { read: 0, write: 0, sAdd: 0 }
   mocks.sync.mockReset().mockResolvedValue({ stored: true })
-  mocks.ban.mockReset().mockResolvedValue(ok({ messagesDeleted: true }))
+  mocks.ban.mockReset().mockResolvedValue(ok({ messagesDeleted: true, kept: [] }))
   mocks.authorizeAction.mockReset().mockResolvedValue({ allowed: true, basis: "idp_permission" })
   mocks.storedUser.mockResolvedValue({ id: 77, is_bot: false, first_name: "Ada", last_name: "Lovelace" })
   items = await start()
@@ -268,7 +268,7 @@ describe("moderation items", () => {
         await settle(...args)
         mocks.failing.read = 1
       })
-      return ok({ messagesDeleted: true })
+      return ok({ messagesDeleted: true, kept: [] })
     })
     expect(await items.press({ itemId: id, action: "ban", actor })).toMatchObject({ status: "done", item: null })
     await vi.waitFor(() => expect(lastSync().resolution?.outcome).toBe("banned"))
