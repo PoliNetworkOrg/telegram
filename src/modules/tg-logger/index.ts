@@ -14,6 +14,7 @@ import { modules } from ".."
 import { BanAllQueueCapacityError } from "../moderation/ban-all-flow"
 import { findBanAllRejection } from "../moderation/ban-all-guard"
 import { type BanAllEntryPoint, isBanAllImmune } from "../moderation/ban-all-immunity"
+import type { KeptRestriction } from "../moderation/restriction"
 import type { ModerationAction, Moderator, PreDeleteResult } from "../moderation/types"
 import { grantedMessageItem, reportItem } from "../moderation-items/item"
 import type { ScheduledDeletions } from "../scheduled-deletions"
@@ -55,7 +56,9 @@ function fmtGrantActor(actor: Types.GrantActor): string {
 
 const MOD_ACTION_TITLE = (props: ModerationAction) =>
   ({
-    MUTE: fmt(({ b }) => b`🤫 ${"duration" in props && props.duration ? "Temp" : "PERMA"} Mute`),
+    MUTE: props.kept?.length
+      ? fmt(({ b }) => b`🤫 Mute not needed`)
+      : fmt(({ b }) => b`🤫 ${"duration" in props && props.duration ? "Temp" : "PERMA"} Mute`),
     KICK: fmt(({ b }) => b`👢 Kick`),
     BAN: fmt(({ b }) => b`🚫 ${"duration" in props && props.duration ? "Temp" : "PERMA"} Ban`),
     MULTI_CHAT_SPAM: fmt(({ b }) => [b`📑 Multi Chat Spam (MuteDel)`]),
@@ -63,6 +66,13 @@ const MOD_ACTION_TITLE = (props: ModerationAction) =>
     UNMUTE: fmt(({ b }) => b`🎤 Unmute`),
     SILENT: fmt(({ b }) => b`🔶 Possible Harmful Content Detection`),
   })[props.action]
+
+/** Says what an automatic mute found in force and left as it was. */
+function describeKept({ kind, until }: KeptRestriction): string {
+  if (kind === "ban") return "already banned or kicked, that stays"
+  const end = until ? `until ${fmtDate(until)}` : "with no end date"
+  return kind === "mute" ? `already muted ${end}, that stays` : `already limited in what it can send ${end}, that stays`
+}
 
 export class TgLogger extends Module<ModuleShared> {
   private automaticLogGate = new IntervalGate(AUTOMATIC_LOG_INTERVAL_MS)
@@ -417,8 +427,12 @@ export class TgLogger extends Module<ModuleShared> {
     const others: string[] = []
     const inviteLink = shouldLog ? (await this.shared.api.getChat(props.chat.id)).invite_link : undefined
 
+    const kept = props.kept ?? []
+    // The duration belongs to the new mute, so it is shown only where one was applied.
+    let isApplied = kept.length === 0
     if (props.action === "MULTI_CHAT_SPAM") {
       const groupByChat = groupMessagesByChat(props.messages)
+      isApplied = kept.length < groupByChat.size
       others.push(fmt(({ b }) => b`\nChats involved:`))
       for (const [chatId, mIds] of groupByChat) {
         const messageChat = props.messages.find((message) => message.chat.id === chatId)?.chat
@@ -427,6 +441,8 @@ export class TgLogger extends Module<ModuleShared> {
           const chatInviteLink =
             shouldLog && "invite_link" in chat && typeof chat.invite_link === "string" ? chat.invite_link : undefined
           others.push(fmt(({ n, i }) => n`${fmtChat(chat, chatInviteLink)} \n${i`Messages: ${mIds.length}`}`))
+          const keptHere = kept.find((restriction) => restriction.chatId === chatId)
+          if (keptHere) others.push(fmt(({ i }) => i`User: ${describeKept(keptHere)}`))
         }
       }
     }
@@ -441,9 +457,10 @@ export class TgLogger extends Module<ModuleShared> {
         // for MULTI_CHAT we have specific per-chat info
         props.action !== "MULTI_CHAT_SPAM" ? `${b`Group:`} ${fmtChat(props.chat, inviteLink)}` : undefined,
 
-        "duration" in props && props.duration
+        "duration" in props && props.duration && isApplied
           ? n`${b`Duration:`} ${props.duration.raw} (until ${props.duration.dateStr})`
           : undefined,
+        props.action === "MUTE" && kept[0] ? n`${b`User:`} ${describeKept(kept[0])}` : undefined,
 
         "reason" in props && props.reason ? n`${b`Reason:`} ${props.reason}` : undefined,
 

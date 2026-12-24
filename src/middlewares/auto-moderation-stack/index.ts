@@ -4,6 +4,7 @@ import ssdeep from "ssdeep.js"
 import { logger } from "@/logger"
 import { modules } from "@/modules"
 import { automaticModerator, Moderation } from "@/modules/moderation"
+import { writeAgainNotice } from "@/modules/moderation/restriction"
 import { measureForkDuration, type TelemetryContextFlavor, TrackedMiddleware } from "@/modules/telemetry"
 import { redis } from "@/redis"
 // import { defer } from "@/utils/deferred-middleware"
@@ -107,7 +108,8 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
 
   /**
    * Handles messages containing links.
-   * If a link is not allowed, mutes the user for 1 minute and deletes the message.
+   * If a link is not allowed, deletes the message and mutes the user for 1 minute, unless a stricter or longer
+   * restriction is in force.
    */
   private async linkHandler(ctx: Filter<ModerationContext<C>, LinkQuery>) {
     const message = ctx.msg
@@ -156,7 +158,8 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
   }
 
   /**
-   * Handles messages sent to multiple chats with similar content.
+   * Handles messages sent to multiple chats with similar content: deletes them and mutes the user in each chat, unless a
+   * stricter or longer restriction is in force there.
    */
   private async multichatSpamHandler(ctx: Filter<ModerationContext<C>, "message:text" | "message:media">) {
     if (ctx.from.is_bot || ctx.whitelisted) return
@@ -198,13 +201,15 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
         return
       }
 
+      const kept = res.value.kept.find(({ chatId }) => chatId === ctx.chat.id)
+      const writeAgain = writeAgainNotice(kept, "Try again in 5 minutes.")
       void ephemeral(
         ctx,
         fmt(
           ({ i, b, n }) => [
             i`Message for ${fmtUser(ctx.from)}.`,
             b`⚠️ Your message was detected as potential spam and has been deleted.`,
-            n`Please avoid sending similar messages to multiple groups/topics in a short period of time. Try again in 5 minutes.`,
+            n`Please avoid sending similar messages to multiple groups/topics in a short period of time.${writeAgain ? ` ${writeAgain}` : ""}`,
           ],
           { sep: "\n" }
         )

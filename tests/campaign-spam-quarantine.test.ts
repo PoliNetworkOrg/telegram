@@ -122,9 +122,9 @@ beforeEach(() => {
   vi.mocked(campaignSpamReputation.pendingState).mockResolvedValue(null)
   vi.mocked(Moderation.mute).mockImplementation(async () => {
     calls.push("mute")
-    return ok({ messagesDeleted: true })
+    return ok({ messagesDeleted: true, kept: [] })
   })
-  vi.mocked(Moderation.ban).mockResolvedValue(ok({ messagesDeleted: true }))
+  vi.mocked(Moderation.ban).mockResolvedValue(ok({ messagesDeleted: true, kept: [] }))
 })
 
 describe("campaign quarantine", () => {
@@ -300,7 +300,7 @@ describe("campaign quarantine", () => {
     expect(tgLogger.discardEvidence).toHaveBeenCalledTimes(discarded)
 
     tgLogger.discardEvidence.mockClear()
-    vi.mocked(Moderation.mute).mockResolvedValueOnce(ok({ messagesDeleted }))
+    vi.mocked(Moderation.mute).mockResolvedValueOnce(ok({ messagesDeleted, kept: [] }))
     tgLogger.actionRequired.mockResolvedValueOnce(null)
     await receive({ message: { text: "来收米" } })
     expect(tgLogger.actionRequired).toHaveBeenCalledOnce()
@@ -323,7 +323,7 @@ describe("campaign quarantine", () => {
   })
 
   it("asks for a manual deletion whenever Telegram did not confirm it", async () => {
-    vi.mocked(Moderation.mute).mockResolvedValue(ok({ messagesDeleted: false }))
+    vi.mocked(Moderation.mute).mockResolvedValue(ok({ messagesDeleted: false, kept: [] }))
     await receive({ message: { text: "来收米 @some_handle" } })
     expect(lastCard()).toContain("delete it by hand")
     expect(lastCard()).not.toContain("the message is deleted")

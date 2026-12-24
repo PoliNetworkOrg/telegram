@@ -1,0 +1,366 @@
+import { Point } from "@influxdata/influxdb-client"
+import { Api, Context as GrammyContext, HttpError } from "grammy"
+import type { Chat, ChatPermissions, Message, Update, User } from "grammy/types"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import type { ModerationAction } from "@/modules/moderation/types"
+import type { TelemetryContextFlavor } from "@/modules/telemetry"
+import type { Context } from "@/utils/types"
+
+const SEND_PERMISSIONS = [
+  "can_send_messages",
+  "can_send_audios",
+  "can_send_documents",
+  "can_send_photos",
+  "can_send_videos",
+  "can_send_video_notes",
+  "can_send_voice_notes",
+  "can_send_polls",
+  "can_send_other_messages",
+] as const
+
+type Status = { status: string; until_date?: number } & Partial<Record<(typeof SEND_PERMISSIONS)[number], boolean>>
+
+/** A Telegram that, like the real one, keeps only the last restriction set for an account in a chat. */
+const telegram = vi.hoisted(() => {
+  const statuses = new Map<number, Status>()
+  return {
+    statuses,
+    getChatMember: vi.fn(),
+    restrictChatMember: vi.fn(
+      async (chatId: number, _userId: number, permissions: ChatPermissions, other?: { until_date?: number }) => {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+        const isLifted = permissions.can_send_messages
+        statuses.set(
+          chatId,
+          isLifted ? { status: "member" } : { status: "restricted", ...permissions, until_date: other?.until_date ?? 0 }
+        )
+        return true as const
+      }
+    ),
+    deleteMessage: vi.fn(async () => true as const),
+    deleteMessages: vi.fn(async () => true as const),
+  }
+})
+const backend = vi.hoisted(() => ({ tg: { access: { resolve: { query: async () => ({}) } } } }))
+const mocks = vi.hoisted(() => ({
+  moderationAction: vi.fn(async (_action: ModerationAction) => ""),
+  record: vi.fn(async (_entry: { type: string; until: Date | null }) => {}),
+  preDelete: vi.fn(async (messages: Message[], _reason: string) => ({ count: messages.length, logMessageIds: [] })),
+  openItem: vi.fn(async (_item: { review?: { mutedUntil: Date | null } }) => {}),
+  ephemeral: vi.fn(async (_ctx: unknown, _text: string) => null),
+  lRange: vi.fn(async (): Promise<string[]> => []),
+}))
+
+vi.mock("@/env", () => ({ env: { BOT_TOKEN: "test-token-for-campaign-fingerprints-123456" } }))
+vi.mock("@/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
+vi.mock("@/backend", () => ({ serviceBackend: backend, backendFor: () => backend }))
+vi.mock("@/redis", () => ({ redis: { rPush: async () => 3, expire: vi.fn(), lRange: mocks.lRange } }))
+vi.mock("@/modules", () => ({
+  modules: {
+    get: () => ({
+      ...mocks,
+      open: mocks.openItem,
+      grants: vi.fn(),
+      preserveEvidence: async () => 70,
+      actionRequired: async () => 71,
+    }),
+    shared: { api: telegram, botInfo: { id: 7, is_bot: true, first_name: "Bot" } },
+  },
+}))
+vi.mock("@/modules/telemetry", async () => import("@/modules/telemetry/middleware"))
+vi.mock("@/middlewares/message-user-storage", () => ({
+  MessageUserStorage: { getInstance: () => ({ get: async () => ({ timestamp: new Date() }) }) },
+}))
+vi.mock("@/utils/messages", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/utils/messages")>()),
+  ephemeral: mocks.ephemeral,
+}))
+vi.mock("@/middlewares/campaign-spam/review", () => ({ campaignSpamReviewKeyboard: vi.fn() }))
+vi.mock("@/middlewares/campaign-spam/service", async () => {
+  const { EMPTY_CAMPAIGN_REPUTATION } = await import("@/middlewares/campaign-spam/classifier")
+  const mutations = {
+    assertOwned: async () => {},
+    openReview: async () => null,
+    markCurrentReview: async () => {},
+  }
+  return {
+    campaignSpamReputation: {
+      inspectAndRecord: async () => EMPTY_CAMPAIGN_REPUTATION,
+      pendingState: async () => null,
+      runActorOperation: async (_actor: unknown, operation: (m: typeof mutations) => unknown) => operation(mutations),
+    },
+  }
+})
+
+import ssdeep from "ssdeep.js"
+import { AutoModerationStack } from "@/middlewares/auto-moderation-stack"
+import { CampaignSpamGuard } from "@/middlewares/campaign-spam"
+import { checkUsername } from "@/middlewares/check-username"
+import { automaticModerator, Moderation } from "@/modules/moderation"
+import { muteAutomatically } from "@/modules/moderation/restriction"
+import { duration } from "@/utils/duration"
+
+const MINUTE = 60
+const DAY = 86_400
+const now = () => Math.floor(Date.now() / 1000)
+const chat = { id: -1001, type: "supergroup" as const, title: "Group" }
+const OTHER_CHAT = -1002
+const target: User = { id: 42, is_bot: false, first_name: "Member" }
+
+const permissions = (allowed: boolean) => Object.fromEntries(SEND_PERMISSIONS.map((name) => [name, allowed]))
+const muted = (until_date: number): Status => ({ status: "restricted", ...permissions(false), until_date })
+const textOnly = (until_date: number): Status => ({ ...muted(until_date), can_send_messages: true })
+const inForce = (chatId = chat.id) => telegram.statuses.get(chatId)
+
+function context(text: string, from: User) {
+  const entities = text.startsWith("https://") ? [{ type: "url" as const, offset: 0, length: text.length }] : []
+  const message = { message_id: 10, date: now(), chat, from, text, entities }
+  const api = Object.assign(new Api("test"), telegram)
+  const me = { id: 7, is_bot: true, first_name: "Bot", username: "test_bot" }
+  const ctx = new GrammyContext({ update_id: 1, message } as Update, api, me as never)
+  return Object.assign(ctx, {
+    point: new Point("test"),
+    stackTimes: {},
+    backend,
+  }) as unknown as TelemetryContextFlavor<Context>
+}
+
+const LONG_TEXT = "Vendo appunti di analisi matematica, fisica tecnica e chimica generale in ottimo stato. ".repeat(3)
+
+/** Everything the bot mutes for on its own, through the middleware that does it. */
+const AUTOMATIC_MUTES: { name: string; seconds: number; send: () => Promise<unknown> }[] = [
+  {
+    name: "missing username",
+    seconds: MINUTE,
+    send: async () => checkUsername(context("ciao", target) as never, async () => {}),
+  },
+  {
+    name: "link",
+    seconds: MINUTE,
+    send: async () =>
+      new AutoModerationStack().middleware()(
+        context("https://facebook.com/page", { ...target, username: "m" }),
+        async () => {}
+      ),
+  },
+  {
+    name: "multichat",
+    seconds: 5 * MINUTE,
+    send: async () => {
+      mocks.lRange.mockResolvedValue([`${ssdeep.digest(LONG_TEXT)}|${OTHER_CHAT}|3`])
+      await new AutoModerationStack().middleware()(context(LONG_TEXT, { ...target, username: "m" }), async () => {})
+    },
+  },
+  {
+    name: "campaign spam",
+    seconds: 15 * MINUTE,
+    send: async () =>
+      new CampaignSpamGuard().middleware()(context("来收米", { ...target, username: "m" }), async () => {}),
+  },
+]
+const [USERNAME, LINK, MULTICHAT, CAMPAIGN] = AUTOMATIC_MUTES as [
+  (typeof AUTOMATIC_MUTES)[0],
+  (typeof AUTOMATIC_MUTES)[0],
+  (typeof AUTOMATIC_MUTES)[0],
+  (typeof AUTOMATIC_MUTES)[0],
+]
+
+const deleted = () => telegram.deleteMessage.mock.calls.length + telegram.deleteMessages.mock.calls.length
+const expectMutedFor = (seconds: number, status = inForce()) => {
+  expect(status).toMatchObject({ status: "restricted", can_send_messages: false, can_send_photos: false })
+  expect(Math.abs((status?.until_date ?? 0) - now() - seconds)).toBeLessThanOrEqual(2)
+}
+const unreadable = async () => {
+  throw new HttpError("failed", new Error("network"))
+}
+const read = async (chatId: number) => telegram.statuses.get(chatId) ?? { status: "member" }
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  telegram.statuses.clear()
+  telegram.getChatMember.mockImplementation(read)
+})
+
+describe.each(AUTOMATIC_MUTES)("automatic mute: $name", ({ name, seconds, send }) => {
+  it.each([
+    { found: "nothing", status: () => undefined },
+    { found: "a shorter mute", status: () => muted(now() + 40) },
+    { found: "a shorter text-only limit", status: () => textOnly(now() + 40) },
+    { found: "a mute that has ended", status: () => muted(now() - 10) },
+    {
+      found: "what an unmute leaves",
+      status: (): Status => ({ status: "restricted", ...permissions(true), until_date: 0 }),
+    },
+  ])("mutes when it finds $found", async ({ status }) => {
+    const before = status()
+    if (before) telegram.statuses.set(chat.id, before)
+    await send()
+    expectMutedFor(seconds)
+    expect(deleted()).toBe(seconds === 5 * MINUTE ? 2 : 1)
+  })
+
+  it.each([
+    { found: "a longer mute", status: () => muted(now() + 7 * DAY) },
+    { found: "a permanent mute", status: () => muted(0) },
+    { found: "a longer mute of an account that left", status: () => ({ ...muted(now() + DAY), is_member: false }) },
+    { found: "a ban", status: (): Status => ({ status: "kicked", until_date: 0 }) },
+  ])("keeps $found and still deletes the message", async ({ status }) => {
+    const before = status()
+    telegram.statuses.set(chat.id, before)
+    await send()
+    expect(inForce()).toEqual(before)
+    expect(telegram.restrictChatMember.mock.calls.filter(([chatId]) => chatId === chat.id)).toEqual([])
+    expect(deleted()).toBe(seconds === 5 * MINUTE ? 2 : 1)
+    expect(mocks.record).not.toHaveBeenCalled()
+  })
+
+  it("mutes when the restriction cannot be read", async () => {
+    telegram.statuses.set(chat.id, muted(now() + 40))
+    telegram.getChatMember.mockImplementation(unreadable)
+    // The campaign guard checks nothing when it cannot tell who the author is.
+    if (name === "campaign spam") telegram.getChatMember.mockImplementationOnce(read)
+    await send()
+    expectMutedFor(seconds)
+    expect(deleted()).toBe(seconds === 5 * MINUTE ? 2 : 1)
+  })
+})
+
+describe("a longer limit that lets the account write text", () => {
+  it.each([USERNAME, LINK, MULTICHAT])("stays after an automatic mute: $name", async ({ send }) => {
+    for (const until of [0, now() + DAY]) {
+      telegram.statuses.set(chat.id, textOnly(until))
+      await send()
+      expect(inForce()).toEqual(textOnly(until))
+    }
+  })
+
+  it("gives way to the mute of a campaign review, as the level decides", async () => {
+    telegram.statuses.set(chat.id, textOnly(now() + DAY))
+    await CAMPAIGN.send()
+    expectMutedFor(CAMPAIGN.seconds)
+  })
+})
+
+describe("what is reported when a restriction stays", () => {
+  const until = now() + 7 * DAY
+  const kept = { chatId: chat.id, kind: "mute", until: new Date(until * 1000) }
+
+  it("tells the log and leaves no new mute in the audit", async () => {
+    telegram.statuses.set(chat.id, muted(until))
+    await LINK.send()
+    expect(mocks.moderationAction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kept: [kept] }))
+    expect(mocks.record).not.toHaveBeenCalled()
+    // The reason is written before the outcome is known.
+    expect(mocks.preDelete.mock.calls[0]?.[1]).toBe("Shared link not allowed")
+  })
+
+  it("records the mute when it is applied", async () => {
+    await LINK.send()
+    expect(mocks.moderationAction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kept: [] }))
+    expect(mocks.record).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: "mute" }))
+  })
+
+  it("mutes in the other chats of a multichat check", async () => {
+    telegram.statuses.set(chat.id, muted(until))
+    await MULTICHAT.send()
+    expectMutedFor(MULTICHAT.seconds, inForce(OTHER_CHAT))
+    expect(mocks.moderationAction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kept: [kept] }))
+  })
+
+  it.each([
+    { ...USERNAME, wait: "in 60 seconds" },
+    { ...MULTICHAT, wait: "in 5 minutes" },
+  ])("tells the account when it can write again: $name", async ({ send, wait }) => {
+    const notice = () => String(mocks.ephemeral.mock.calls.at(-1)?.[1])
+    await send()
+    expect(notice()).toContain(wait)
+
+    telegram.statuses.set(chat.id, muted(until))
+    await send()
+    expect(notice()).toContain("You were already muted in this group until")
+    expect(notice()).not.toContain(wait)
+
+    telegram.statuses.set(chat.id, textOnly(until))
+    await send()
+    expect(notice()).not.toContain("already muted")
+    expect(notice()).not.toContain(wait)
+  })
+
+  it("shows on the review the end of a mute set while the message was being handled", async () => {
+    // The guard reads the restriction before the mute, which finds a longer one.
+    telegram.getChatMember.mockImplementation(async (chatId: number) => {
+      if (telegram.deleteMessages.mock.calls.length > 0) telegram.statuses.set(chat.id, muted(until))
+      return read(chatId)
+    })
+    await CAMPAIGN.send()
+    expect(inForce()).toEqual(muted(until))
+    expect(mocks.openItem.mock.calls[0]?.[0].review?.mutedUntil).toEqual(kept.until)
+  })
+})
+
+describe("Telegram calls and timing", () => {
+  it("restricts once for a burst of messages", async () => {
+    for (let index = 0; index < 5; index++) await USERNAME.send()
+    expect(telegram.restrictChatMember).toHaveBeenCalledOnce()
+    expect(telegram.getChatMember).toHaveBeenCalledTimes(5)
+    expect(telegram.deleteMessage).toHaveBeenCalledTimes(5)
+  })
+
+  it("reads the member no more than before for a mute through Moderation", async () => {
+    await LINK.send()
+    // The trust check, the check on the target, and the one before the mute.
+    expect(telegram.getChatMember).toHaveBeenCalledTimes(3)
+    expect(telegram.restrictChatMember).toHaveBeenCalledOnce()
+  })
+
+  it("goes by the status read earlier for the same action when it cannot be read again", async () => {
+    telegram.statuses.set(chat.id, muted(0))
+    telegram.getChatMember.mockImplementation(async (chatId: number) =>
+      telegram.deleteMessages.mock.calls.length > 0 ? unreadable() : read(chatId)
+    )
+    await LINK.send()
+    expect(inForce()).toEqual(muted(0))
+  })
+
+  it("never lets a short mute reach Telegram too late, which would make it permanent", async () => {
+    await muteAutomatically(telegram as never, chat.id, target.id, now() + 5)
+    expectMutedFor(MINUTE)
+  })
+
+  it("reports a mute that Telegram refuses as failed", async () => {
+    telegram.restrictChatMember.mockRejectedValueOnce(new Error("not enough rights"))
+    const bot: User = { id: 7, is_bot: true, first_name: "Bot" }
+    const result = await Moderation.mute(target, chat as Chat, automaticModerator(bot), null)
+    expect(result._unsafeUnwrapErr().code).toBe("PERFORM_ERROR")
+  })
+})
+
+describe("what a person decides", () => {
+  const user: User = { id: 1, is_bot: false, first_name: "Mod" }
+  const byPerson = [
+    { basis: "idp_permission" as const, status: () => muted(0) },
+    { basis: "idp_permission" as const, status: () => muted(now() + 7 * DAY) },
+    { basis: "telegram_chat_admin" as const, status: () => muted(0) },
+    { basis: "telegram_chat_admin" as const, status: () => textOnly(0) },
+  ]
+
+  it.each(byPerson)("shortens a longer restriction with a temporary mute ($basis)", async ({ basis, status }) => {
+    telegram.statuses.set(chat.id, status())
+    const result = await Moderation.mute(target, chat as Chat, { user, basis }, duration.zod.parse("10m"))
+    expect(result.isOk()).toBe(true)
+    expectMutedFor(10 * MINUTE)
+    expect(mocks.record).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: "mute", basis }))
+  })
+
+  it.each(byPerson)("lifts any restriction with an unmute ($basis)", async ({ basis, status }) => {
+    telegram.statuses.set(chat.id, status())
+    expect((await Moderation.unmute(target, chat as Chat, { user, basis })).isOk()).toBe(true)
+    expect(inForce()?.status).toBe("member")
+  })
+
+  it("stands when an automatic mute runs at the same moment", async () => {
+    const mute = Moderation.mute(target, chat as Chat, { user, basis: "idp_permission" }, null)
+    await Promise.all([mute, USERNAME.send(), LINK.send()])
+    expect(inForce()).toMatchObject({ status: "restricted", until_date: 0 })
+  })
+})

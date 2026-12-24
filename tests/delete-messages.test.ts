@@ -98,11 +98,11 @@ describe("Moderation.deleteMessages", () => {
         "test"
       )
     dependencies.deleteMessages.mockResolvedValue(true)
-    expect((await mute(message(10, HOUR))).unwrapOr(null)).toEqual({ messagesDeleted: true })
-    expect((await mute(message(10, 49 * HOUR))).unwrapOr(null)).toEqual({ messagesDeleted: false })
+    expect((await mute(message(10, HOUR))).unwrapOr(null)).toMatchObject({ messagesDeleted: true })
+    expect((await mute(message(10, 49 * HOUR))).unwrapOr(null)).toMatchObject({ messagesDeleted: false })
 
     dependencies.deleteMessages.mockRejectedValueOnce(new Error("400: Bad Request"))
-    expect((await mute(message(10, HOUR))).unwrapOr(null)).toEqual({ messagesDeleted: false })
+    expect((await mute(message(10, HOUR))).unwrapOr(null)).toMatchObject({ messagesDeleted: false })
 
     // The message is deleted before the mute, so a refused mute can still leave it deleted.
     dependencies.restrictChatMember.mockRejectedValue(new Error("400: Bad Request"))

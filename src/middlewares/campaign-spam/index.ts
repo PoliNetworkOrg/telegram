@@ -525,7 +525,9 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           automaticModerator(ctx.me),
           muteDuration,
           [ctx.msg],
-          `Campaign spam: ${reasons.join(", ")}`
+          `Campaign spam: ${reasons.join(", ")}`,
+          // The level of the message decides, also for a Low account that can write text only.
+          { replacesTextOnly: true }
         )
         if (result.isErr()) {
           const { error } = result
@@ -537,8 +539,11 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           return
         }
 
+        // Someone may have muted the account for longer in the meantime.
+        const [kept] = result.value.kept
+        const muteEnd = kept ? (kept.until ?? undefined) : muteDuration?.date
         logger.info(
-          { actorId: ctx.from.id, chatId: ctx.chatId, suspicion, mutedUntil: muteDuration?.dateStr, attempts },
+          { actorId: ctx.from.id, chatId: ctx.chatId, suspicion, mutedUntil: muteEnd?.toISOString(), attempts },
           "[CampaignSpam] Message muted for review"
         )
         const cardMessageId = await this.queueReview(
@@ -560,7 +565,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
             suspicion,
             attempts,
             firstAttemptAt,
-            mutedUntil: muteDuration?.date,
+            mutedUntil: muteEnd,
             joinedAt: reputation.joinedAt,
             distinctAuthors: reputation.slowDistinctAuthors,
             distinctChats: reputation.slowDistinctChats,

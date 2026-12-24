@@ -1,6 +1,14 @@
-import { type Api, GrammyError } from "grammy"
 import type { ChatMemberRestricted, ChatPermissions } from "grammy/types"
 import { changeMember } from "@/modules/moderation/member-status"
+import {
+  endOf,
+  type MemberApi,
+  MIN_RESTRICTION_SECONDS,
+  nowSeconds,
+  type Restriction,
+  restrictionInForce,
+  SEND_PERMISSIONS,
+} from "@/modules/moderation/restriction"
 import { RestrictPermissions } from "@/utils/chat"
 
 /**
@@ -9,23 +17,9 @@ import { RestrictPermissions } from "@/utils/chat"
  * read, these functions change nothing and throw.
  */
 
-type MemberApi = Pick<Api, "getChatMember" | "restrictChatMember">
-
 /** `review` is read-only, `supervised` text-only. */
 export type MemberHold = "review" | "supervised"
 
-const SEND_PERMISSIONS = [
-  "can_send_messages",
-  "can_send_audios",
-  "can_send_documents",
-  "can_send_photos",
-  "can_send_videos",
-  "can_send_video_notes",
-  "can_send_voice_notes",
-  "can_send_polls",
-  "can_send_other_messages",
-  "can_add_web_page_previews",
-] as const
 const OTHER_PERMISSIONS = [
   "can_react_to_messages",
   "can_change_info",
@@ -51,33 +45,14 @@ const REVIEW_PERMISSIONS: SendPermissions = {
 }
 const TEXT_ONLY_PERMISSIONS: SendPermissions = { ...REVIEW_PERMISSIONS, can_send_messages: true }
 
-/** Telegram takes anything shorter than 30 seconds as forever. */
-const MIN_RESTRICTION_SECONDS = 60
 /** Tolerance when comparing the end of a restriction with the one the guard asked for. */
 const END_TOLERANCE_SECONDS = 60
-
-type Restriction = ChatMemberRestricted | "banned" | null
 
 export type HoldOutcome = {
   /** What the hold replaced, or what stays when it was not applied. */
   before: Restriction
   /** The hold now in force; null when the restriction already there was kept. */
   applied: { permissions: SendPermissions; untilDate: number } | null
-}
-
-const nowSeconds = () => Math.floor(Date.now() / 1000)
-const endOf = (restriction: ChatMemberRestricted) => restriction.until_date || Number.POSITIVE_INFINITY
-
-/** Reads what is in force, also for accounts that left. An expired restriction counts as none. */
-async function restrictionInForce(api: MemberApi, chatId: number, userId: number): Promise<Restriction> {
-  const member = await api.getChatMember(chatId, userId).catch((error: unknown) => {
-    // Telegram does not know the user in this chat.
-    if (error instanceof GrammyError && error.error_code === 400) return null
-    throw error
-  })
-  if (member?.status === "kicked") return "banned"
-  if (member?.status !== "restricted" || endOf(member) <= nowSeconds()) return null
-  return member
 }
 
 function hasPermissions(restriction: ChatMemberRestricted, permissions: SendPermissions): boolean {

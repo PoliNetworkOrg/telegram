@@ -132,6 +132,24 @@ first-post classifications with reasons and cross-chat counts, join decisions an
 review delivery, local bans, network BanAll starts, moderator decisions, and dependency failures. Identifiers let
 operators correlate actions without logging raw message text, contact details, or the fingerprint secret.
 
+## Automatic mutes
+
+Telegram keeps one restriction per member, so a new one replaces the last. The mutes the bot applies on its own (missing
+username, links that are not allowed, similar messages in several chats, campaign spam) keep the restriction already in
+force, whoever set it, when it is stricter or lasts longer. They all go through `muteAutomatically` in
+`src/modules/moderation/restriction.ts`, in the same per-member queue as every other change:
+
+- A mute that ends later stays, and so does one without an end date. One that ends sooner, or has ended, is replaced.
+- A limit that still lets the account write text stays when it ends later than the new mute. Only the mute of a campaign
+  review replaces it, because there the level decides, as described above.
+- A ban or a kick stays. A restriction outlives leaving the group, so it also counts for accounts that left.
+- When the restriction cannot be read, the bot goes by the status it read earlier for the same message, and mutes if there
+  is none.
+
+The message is deleted in any case. When the mute is not needed, the log says what stays and until when, no notice promises
+a different end, and no mute is added to the audit log. `/mute`, `/tmute`, `/unmute`, the buttons of the cards, and changes made in Telegram
+always replace the restriction in force, also with a shorter one.
+
 ## Moderation from the dashboard
 
 The cards that wait for a moderator (user reports, campaign spam reviews, messages sent with a grant) are also shown in
