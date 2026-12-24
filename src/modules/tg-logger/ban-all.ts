@@ -40,25 +40,31 @@ export type BanAll = {
 }
 
 export const getProgressText = (state: BanAll["state"]): string => {
-  if (state.jobCount === 0) return fmt(({ i }) => i`\nFetching groups...`)
+  // Progress is first reported when a group is processed, so until then the operation is waiting in the queue
+  if (state.jobCount === 0) return fmt(({ b }) => b`⏳ In queue`)
 
-  const progress = (state.successCount + state.failedCount) / state.jobCount
+  const processed = state.successCount + state.failedCount
+  const remaining = state.jobCount - processed
+  const counters = `🟢 ${state.successCount}${spaces(6)}🔴 ${state.failedCount}`
+
+  if (remaining === 0) return fmt(({ n, b }) => n`${b`✅ Completed`}${spaces(6)}${counters}`)
+
+  const progress = processed / state.jobCount
   const percent = (progress * 100).toFixed(1)
   const barLength = 18
 
-  const stateEmoji = `🟢 ${state.successCount}${spaces(10)}🔴 ${state.failedCount}${spaces(10)}⏸️ ${state.jobCount - state.successCount - state.failedCount}`
   return fmt(
     ({ n, b, i }) => [
-      n`\n${b`Progress`} ${i`(${state.jobCount} groups)`}`,
-      n`${unicodeProgressBar(progress, barLength)} ${percent}% `,
-      n`${stateEmoji}`,
+      n`${b`⚙️ In progress`} ${i`(${state.jobCount} groups)`}`,
+      n`${unicodeProgressBar(progress, barLength)} ${percent}%`,
+      n`${counters}${spaces(6)}⏸️ ${remaining}`,
     ],
     { sep: "\n" }
   )
 }
 
 /**
- * Generate the message text of the BanAll case, based on current voting situation.
+ * Generate the message text of the BanAll case, based on its current progress.
  *
  * @param data - The BanAll data including message and reporter.
  * @returns A formatted string of the message text.
@@ -73,7 +79,6 @@ export const getBanAllText = (data: BanAll) =>
       data.type === "BAN" ? n`${b`📋 Reason:`} ${data.reason ? data.reason : i`N/A`}` : undefined,
       "",
       skip`${getProgressText(data.state)}`,
-      "",
     ],
     { sep: "\n" }
   )
