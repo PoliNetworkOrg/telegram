@@ -106,6 +106,10 @@ describe("checkForAllowedLinks: invite links", () => {
     "tg://resolve?domain=polinetwork&domain=%FF&appname=app&appname=%FF",
     `${OWN_LINK}\ufeffciao`,
     "https://t\ufeff.me/+AbCdEfGh123",
+    "a:b@t\ufeff.me/+AbCdEfGh123",
+    "mailto:studente@mail.polimi.it",
+    "user:pass@example.com/+SpamCode",
+    "tg:resolve?domain=polinetwork",
   ])("allows %s", async (text) => {
     await expect(checkForAllowedLinks([text])).resolves.toBe(true)
   })
@@ -224,6 +228,10 @@ describe("checkForAllowedLinks: invite links", () => {
     "https://t.me/polinetwork\ufeffhttps://t.me/+SpamCode",
     "joinchat.t.me.example.com:443/SpamCode",
     "joinchat.t.me.example.com:/SpamCode",
+    "a:b@t\ufeff.me/+SpamCode",
+    "a:b@\uff54.me/+SpamCode",
+    "a:b@discord\ufeff.gg/abc",
+    "tg:join@x?invite=SpamCode",
   ])("refuses %s", async (text) => {
     await expect(checkForAllowedLinks([text])).resolves.toBe(false)
   })

@@ -15,6 +15,7 @@ const SPACE = /[^\S\ufeff]+/
 
 /** Only hosts have dots, so `t.me.example.com:443/` does not start with a scheme. */
 const SCHEME = /^[a-z][a-z\d+-]*:/i
+const SCHEME_AND_HOST = /^[a-z][a-z\d+-]*:\/\//i
 
 /** A `.` or `..` path segment, also escaped: a browser removes it, Telegram's apps keep it. */
 const DOT_SEGMENT = /(?<=[/\\])(?:\.|%2e){1,2}(?=[/\\?#]|$)/gi
@@ -36,7 +37,11 @@ const TELEGRAM_INVITE_PATH = /^\/+(?:s\/+)*(?:[+ ]|(joinchat|joinchannel|addlist
 export function extractInvites(inputs: string[]): Invite[] {
   const links = new Set<string>()
   for (const input of inputs) {
-    if (!SPACE.test(input)) links.add(SCHEME.test(input) ? input : `https://${input}`)
+    if (!SPACE.test(input)) {
+      if (SCHEME.test(input)) links.add(input)
+      // without `//` after it, what looks like a scheme can be the name in `user:pass@host/`
+      if (!SCHEME_AND_HOST.test(input)) links.add(`https://${input}`)
+    }
     for (const word of input.split(SPACE)) {
       const starts = [...word.matchAll(LINK_START)].map(({ index }) => index)
       // Two joined links are both found. Only the first is read to the end of the word: reading them all to there takes
