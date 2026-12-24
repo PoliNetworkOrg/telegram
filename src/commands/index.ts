@@ -5,6 +5,7 @@ import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
 import { modules } from "@/modules"
 import type { TelemetryContextFlavor } from "@/modules/telemetry"
+import { toExceptionLog } from "@/modules/tg-logger/types"
 import { redis } from "@/redis"
 import { fmt } from "@/utils/format"
 import { ephemeral } from "@/utils/messages"
@@ -80,7 +81,7 @@ export const commands = new ManagedCommands<Context, ConversationContext, Comman
       logger.error({ error }, `[ManagedCommands] Error in handler for command '/${command.trigger}'`)
       await modules
         .get("tgLogger")
-        .exception({ type: "UNKNOWN", error }, "managedCommands.handlerError() -- command handler")
+        .exception(toExceptionLog(error), "managedCommands.handlerError() -- command handler")
         .catch(() => {})
       // TODO: we should figure out what to tell the user, maybe if we have some telemetry we can produce an error report id here?
       await context.reply(`An error occurred: ${String(error)}`).catch(() => {})

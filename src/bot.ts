@@ -3,7 +3,7 @@ import { hydrate } from "@grammyjs/hydrate"
 import { hydrateReply, parseMode } from "@grammyjs/parse-mode"
 import { run, sequentialize } from "@grammyjs/runner"
 import { Point } from "@influxdata/influxdb-client"
-import { Bot, GrammyError, HttpError } from "grammy"
+import { Bot } from "grammy"
 import type { Update } from "grammy/types"
 import { backendFor, backendHealthCheck } from "./backend"
 import { commands } from "./commands"
@@ -22,9 +22,9 @@ import { modules, sharedDataInit } from "./modules"
 import { Moderation } from "./modules/moderation"
 import { telemetry } from "./modules/telemetry/middleware"
 import { tgApiTelemetry } from "./modules/telemetry/transformer"
-import type { ExceptionLog } from "./modules/tg-logger/types"
+import { type ExceptionLog, toExceptionLog } from "./modules/tg-logger/types"
 import { redis } from "./redis"
-import { getUpdateConcurrencyKeys, TELEGRAM_API_RETRY_OPTIONS } from "./utils/bot-resilience"
+import { getUpdateConcurrencyKeys, retryReadsOnNetworkError, TELEGRAM_API_RETRY_OPTIONS } from "./utils/bot-resilience"
 import { once } from "./utils/once"
 import { setTelegramId } from "./utils/telegram-id"
 import type { Context, ModuleShared } from "./utils/types"
@@ -60,6 +60,7 @@ const bot = new Bot<Context>(env.BOT_TOKEN)
 bot.use(hydrate())
 bot.use(hydrateReply)
 
+bot.api.config.use(retryReadsOnNetworkError())
 bot.api.config.use(autoRetry(TELEGRAM_API_RETRY_OPTIONS))
 bot.api.config.use(parseMode("MarkdownV2"))
 bot.api.config.use(tgApiTelemetry())
@@ -115,16 +116,7 @@ async function logException(props: ExceptionLog, context: string) {
 }
 
 bot.catch(async (err) => {
-  const { error } = err
-  if (error instanceof GrammyError) {
-    await logException({ type: "BOT_ERROR", error }, "bot.catch() -- middleware stack")
-  } else if (error instanceof HttpError) {
-    await logException({ type: "HTTP_ERROR", error }, "bot.catch() -- middleware stack")
-  } else if (error instanceof Error) {
-    await logException({ type: "GENERIC", error }, "bot.catch() -- middleware stack")
-  } else {
-    await logException({ type: "UNKNOWN", error }, "bot.catch() -- middleware stack")
-  }
+  await logException(toExceptionLog(err.error), "bot.catch() -- middleware stack")
 
   const e = err as { ctx: { api?: unknown } }
   delete e.ctx.api // LEAKS API TOKEN IN LOGS!!
