@@ -1,10 +1,10 @@
-import { hostMatchesDomain } from "./hostnames"
+import { decodeEscapes, hostMatchesDomain, parseUrl } from "./hostnames"
 
 export type Invite = { service: "telegram" | "discord" | "whatsapp"; code: string }
 
 /**
  * Where a link that may be an invite starts: `tg:`, or one of these hosts or their subdomains, only at the start of a
- * hostname (not inside `invest.me`). Each link is read from here to the next space, so two joined links are both found.
+ * hostname (not inside `invest.me`).
  */
 const LINK_START =
   /(?<![a-z0-9.-])(?:tg:|(?:[a-z0-9-]+\.)*(?:t\.me|telegram\.(?:me|dog|org)|discord\.gg|discord(?:app)?\.com|whatsapp\.com)\.?(?::\d*)?[/\\?#])/gi
@@ -31,9 +31,14 @@ export function extractInvites(inputs: string[]): Invite[] {
   const links = new Set<string>()
   for (const input of inputs) {
     if (!/\s/.test(input)) links.add(/^[a-z][a-z\d+.-]*:/i.test(input) ? input : `https://${input}`)
-    for (const { index } of input.matchAll(LINK_START)) {
-      const link = input.slice(index).split(/\s/, 1)[0]
-      links.add(/^tg:/i.test(link) ? link : `https://${link}`)
+    for (const word of input.split(/\s+/)) {
+      const starts = [...word.matchAll(LINK_START)].map(({ index }) => index)
+      // Two joined links are both found. Only the first is read to the end of the word: reading them all to there takes
+      // too long when there are many, and Telegram marks each link it opens with an entity, which is read whole above
+      starts.forEach((start, i) => {
+        const link = word.slice(start, i === 0 ? undefined : starts[i + 1])
+        links.add(/^tg:/i.test(link) ? link : `https://${link}`)
+      })
     }
   }
   const invites = [...links].flatMap((link) => parseInvites(link))
@@ -42,9 +47,10 @@ export function extractInvites(inputs: string[]): Invite[] {
 
 /** A link is read both as a browser does and as it is written: the apps still open `t.me/+code/..`. */
 function parseInvites(link: string, nested = false): Invite[] {
-  return [...new Set([link, link.replace(DOT_SEGMENT, "~")])].flatMap((reading) =>
-    URL.canParse(reading) ? urlInvites(new URL(reading), nested) : []
-  )
+  return [...new Set([link, link.replace(DOT_SEGMENT, "~")])].flatMap((reading) => {
+    const url = parseUrl(reading)
+    return url ? urlInvites(url, nested) : []
+  })
 }
 
 function urlInvites(url: URL, nested: boolean): Invite[] {
@@ -52,12 +58,15 @@ function urlInvites(url: URL, nested: boolean): Invite[] {
 
   const host = url.hostname.replace(/\.$/, "")
   const on = (domain: string) => hostMatchesDomain(host, domain)
-  const path = decode(url.pathname)
+  const path = decodeEscapes(url.pathname)
+  const pathAfterName = `/${host.split(".")[0]}${path}`
 
   if (TELEGRAM_HOSTS.some(on)) {
     // Telegram for Android opens `<name>.t.me/<path>` as `t.me/<name>/<path>`
-    return [path, `/${host.split(".")[0]}${path}`].flatMap(telegramPathInvite)
+    return [path, pathAfterName].flatMap(telegramPathInvite)
   }
+  // it also only looks at how the host starts, so it opens `joinchat.t.me.example.com/<code>` as well
+  if (/^(?:joinchat|addlist|folder)\.t\.me/.test(host)) return telegramPathInvite(pathAfterName)
   if (on("telegram.org")) {
     if (nested) return []
     // Telegram Web takes a `tg:` link in its fragment, after the first `?` if there is one:
@@ -81,23 +90,28 @@ function telegramPathInvite(path: string): Invite[] {
   return invites.filter(({ code }) => !PHONE_NUMBER.test(code))
 }
 
-/** `tg://join?invite=<code>`, `tg://addlist?slug=<code>` and `tg://resolve`, with or without the slashes. */
+/** `tg://join?invite=<code>`, `tg://addlist?slug=<code>`, `tg://resolve` and `tg://boost`, with or without the slashes. */
 function telegramAppInvites(url: URL): Invite[] {
   // Android only looks at how the action starts
-  const action = decode(`${url.hostname}${url.pathname}`).replace(/^\/+/, "").toLowerCase()
+  const action = decodeEscapes(`${url.hostname}${url.pathname}`).replace(/^\/+/, "").toLowerCase()
   // all of them, in any case: the apps differ on which one they read
   const values = (key: string) =>
     [...url.searchParams].filter(([name]) => name.toLowerCase() === key).map(([, value]) => value)
 
   if (action.startsWith("join")) return values("invite").flatMap(telegramInvite)
   if (action.startsWith("addlist")) return values("slug").flatMap(telegramInvite)
+  // iOS opens the `t.me` link it makes of these. For `resolve` it takes the last of each parameter, named exactly so:
+  // reading only that one also keeps a message full of them fast
+  const last = (key: string) => url.searchParams.getAll(key).findLast(Boolean) ?? ""
   if (action.startsWith("resolve")) {
-    // iOS turns these into `t.me/+<phone>` and `t.me/<domain>/<appname>`, with the last `appname`
-    const app = values("appname").at(-1) ?? ""
-    const paths = [...values("phone").map((phone) => `+${phone}`), ...values("domain").map((name) => `${name}/${app}`)]
-    return paths.flatMap((path) => parseInvites(`https://t.me/${path}`))
+    return [`+${last("phone")}`, `${last("domain")}/${last("appname")}`].flatMap(telegramLinkInvites)
   }
+  if (action.startsWith("boost")) return values("domain").flatMap(telegramLinkInvites)
   return []
+}
+
+function telegramLinkInvites(path: string): Invite[] {
+  return parseInvites(`https://t.me/${path}`)
 }
 
 /** A `+` or space before the code is skipped: `t.me/joinchat/+<code>` */
@@ -107,15 +121,4 @@ function telegramInvite(value: string): Invite[] {
 
 function invite(service: Invite["service"], code: string | undefined): Invite[] {
   return code ? [{ service, code }] : []
-}
-
-/** Escapes that decode to nothing valid become `_`, so the code they are in is not taken for another one. */
-function decode(path: string): string {
-  return path.replace(/(?:%[0-9a-f]{2})+/gi, (escapes) => {
-    try {
-      return decodeURIComponent(escapes)
-    } catch {
-      return decodeURIComponent(escapes.replace(/%[89a-f]./gi, "_"))
-    }
-  })
 }

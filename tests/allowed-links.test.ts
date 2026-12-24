@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { POLINETWORK_DISCORD_GUILD_ID } from "@/middlewares/auto-moderation-stack/constants"
 import { checkForAllowedLinks } from "@/middlewares/auto-moderation-stack/functions"
-import { extractInvites } from "@/middlewares/auto-moderation-stack/invites"
 
 const OWN_LINK = "https://t.me/+AbCdEfGh123"
 
@@ -80,6 +79,28 @@ describe("checkForAllowedLinks: invite links", () => {
     "https://polinetwork.t.me/123",
     "https://wa.me/393331234567",
     "ciao, la lista: c'è posto + caffè/list/abc. tg: 100%",
+    "tg://resolve?domain=joinchat&appname=AbCdEfGh123&APPNAME=SpamCode",
+    "tg://resolve?domain=polinetwork&appname=app&startapp=SpamCode",
+    "tg://resolve?domain=polinetwork&appname",
+    "tg://resolve?domain=polinetwork&start=SpamCode",
+    "tg://boost?domain=polinetwork",
+    "tg://boost?domain=%2BAbCdEfGh123",
+    "tg://boost?domain=joinchat%2FAbCdEfGh123",
+    "tg://boost?channel=1234567890",
+    "https://t.me/polinetwork?boost",
+    "https://t.me/boost/polinetwork",
+    "https://t.me/boost?c=1234567890",
+    "https://t.me/c/1234567890?boost",
+    "https://polinetwork.t.me?boost",
+    "https://joinchat.t.me.example.com/AbCdEfGh123",
+    "https://joinchat.t.me.example.com",
+    "https://t.me.example.com/+SpamCode",
+    "https://polinetwork.t.me.example.com/joinchat/SpamCode",
+    "https://myjoinchat.t.me.example.com/SpamCode",
+    "https://joinchat.at.me.example.com/SpamCode",
+    "https://joinchat.example.com/SpamCode",
+    "https://folder.example.com/t.me",
+    "https://s.t.me.example.com/+SpamCode",
   ])("allows %s", async (text) => {
     await expect(checkForAllowedLinks([text])).resolves.toBe(true)
   })
@@ -168,6 +189,23 @@ describe("checkForAllowedLinks: invite links", () => {
     "https://ｔ.me/+SpamCode",
     "ｔ.me/+SpamCode",
     "ｔ.me:443/+SpamCode",
+    "tg://resolve?domain=joinchat&appname=SpamCode&APPNAME=AbCdEfGh123",
+    "tg://resolve?domain=joinchat&appname=SpamCode&appname",
+    "tg://resolve?phone=AbCdEfGh123&phone=SpamCode",
+    "tg://boost?domain=%2BSpamCode",
+    "tg://boost?domain=joinchat%2FSpamCode",
+    "tg:boost?domain=folder/SpamCode",
+    "tg://boost?domain=polinetwork&domain=%2BSpamCode",
+    "https://web.telegram.org/k/#?tgaddr=tg%3A%2F%2Fboost%3Fdomain%3D%252BSpamCode",
+    "https://joinchat.t.me.example.com/SpamCode",
+    "https://addlist.t.me.example.com/SpamCode",
+    "https://folder.t.me.example.com/SpamCode",
+    "joinchat.t.me.example.com/SpamCode",
+    "ciao tg://join?x=tg:&invite=SpamCode",
+    "ciao https://t.me/polinetwork,https://t.me/polinetwork,https://t.me/+SpamCode",
+    `https://t${"\u00ad".repeat(300)}.me/+SpamCode`,
+    `https://t${"%C2%AD".repeat(300)}.me/+SpamCode`,
+    `https://${"a".repeat(300)}@t.me/+SpamCode`,
   ])("refuses %s", async (text) => {
     await expect(checkForAllowedLinks([text])).resolves.toBe(false)
   })
@@ -198,30 +236,35 @@ describe("checkForAllowedLinks: invite links", () => {
     await expect(checkForAllowedLinks([text])).resolves.toBeTypeOf("boolean")
   })
 
-  it.each([
-    "t.me/",
-    "a.",
-    "tg:",
-    "tg://join?",
-    "&invite=",
-    "s/",
-    "%2B",
-    "%FF",
-    "/..",
-    "https://web.telegram.org/#tgaddr=",
-    "tg:resolve?domain=a&phone=",
-  ])("stays fast on a message full of %j", (part) => {
-    const text = part.repeat(4096 / part.length)
-    const start = performance.now()
-    for (const prefix of [
-      "",
-      "https://t.me/",
-      "tg://join?a",
-      "tg://resolve?domain=a",
-      "https://web.telegram.org/#?a",
-    ]) {
-      extractInvites([prefix + text, `ciao ${prefix}${text}`])
+  const distinctLetters = String.fromCharCode(...Array.from({ length: 4000 }, (_, i) => 0x4e00 + i))
+  const manyDomains = (size: number) =>
+    `${"tg:resolve?".repeat(size * 0.03)}${"domain=&".repeat(size * 0.04)}appname=${"/.".repeat(size * 0.16)}`
+
+  // A message has up to 4,096 characters and 100 entities. Each check takes up to about 20 ms on a development machine,
+  // and took 0.3 to 13 s when reading was quadratic: the limit leaves room for a CI runner ten times slower
+  it.each<[string, string[]]>([
+    ...["t.me/", "a", "a-", "a.", "-", "tg:", "tg:/", "tg://join?", "&invite=", "s/", "+", "%2B", "%FF", "/.."].map(
+      (part) => [`a message full of ${part}`, [part.repeat(4096 / part.length)]] as [string, string[]]
+    ),
+    ["many domains and a long appname", [manyDomains(4096)]],
+    ["the same in tgaddr", [`telegram.org/#&tgaddr=${manyDomains(4050)}`]],
+    ["many tgaddr", [`${"telegram.org/#".repeat(140)}${"&tgaddr=https:t.me/".repeat(110)}`]],
+    ["many phones", [`${"tg:resolve?".repeat(180)}${"&phone=1".repeat(260)}`]],
+    ["many boosts", [`${"tg:boost?".repeat(200)}${"&domain=x".repeat(250)}`]],
+    ["a long host in another script", [`https://${distinctLetters}`]],
+    ["many entities with many domains", Array(100).fill(manyDomains(2000))],
+    ["many entities with many links", Array(100).fill("tg:/".repeat(500))],
+    ["many entities with one long word", Array(100).fill("a".repeat(2000))],
+    ["many entities with a long host in another script", Array(100).fill(`https://${distinctLetters.slice(0, 2000)}`)],
+  ])("stays fast on %s", async (_, links) => {
+    const times: number[] = []
+    for (let i = 0; i < 3; i++) {
+      // none is the same string as another, which would be read once
+      const inputs = links.flatMap((link, n) => [`${link}${n}`, `ciao ${link}${n}`])
+      const start = performance.now()
+      await checkForAllowedLinks(inputs)
+      times.push(performance.now() - start)
     }
-    expect(performance.now() - start).toBeLessThan(4000)
+    expect(Math.min(...times)).toBeLessThan(250)
   })
 })
