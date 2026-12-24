@@ -113,8 +113,8 @@ limit of a Low account. When a limit that still lets the account write something
 has no end if the limit is permanent. Only the guard's own text-only holds do not extend it. The guard recognizes them by
 the stored state of the account, the exact permissions, and an end no later than the hold could have; any other limit
 counts as set by a person. It lifts only a hold it recognizes as its own. If it cannot read the restriction in force, it
-neither holds nor lifts anything, but still mutes the author of a suspicious message. `Release`, `/unmute` and a change
-made in Telegram by an administrator always apply, also to a limit that the mute replaced.
+changes nothing: a suspicious message is still deleted, and its copy stays in the topic without a card. `Release`,
+`/unmute` and a change made in Telegram by an administrator always apply, also to a limit that the mute replaced.
 
 Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
 message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also mute
@@ -151,15 +151,16 @@ force, whoever set it, when it is stricter or lasts longer. They all go through 
 `src/modules/moderation/restriction.ts`, in the same per-member queue as every other change:
 
 - A mute that ends later stays, and so does one without an end date. One that ends sooner, or has ended, is replaced.
-- A limit that still lets the account write something stays when it ends later than the new mute, except for a campaign
+- A limit that still lets the account send something stays when it ends later than the new mute, except for a campaign
   review: that always mutes the account, until the limit would have ended, or with no end if the limit is permanent.
 - A ban or a kick stays. A restriction outlives leaving the group, so it also counts for accounts that left.
-- When the restriction cannot be read, the bot goes by the status it read earlier for the same message, and mutes if there
-  is none.
+- What the group denies to everyone is not a limit on the account. The bot reads the group's permissions only for an
+  account that lacks some of them and has others. If they cannot be read, every missing one counts as a limit.
+- When the restriction cannot be read, the bot changes nothing and logs it.
 
-The message is deleted in any case. When the mute is not needed, the log says what stays and until when, no notice promises
-a different end, and no mute is added to the audit log. `/mute`, `/tmute`, `/unmute`, the buttons of the cards, and changes made in Telegram
-always replace the restriction in force, also with a shorter one.
+The message is deleted in any case. When the mute is not needed, the log says what stays and until when, no notice
+promises a different end, and no mute is added to the audit log. `/mute`, `/tmute`, `/unmute`, the buttons of the cards,
+and changes made in Telegram always replace the restriction in force, also with a shorter one.
 
 ## Moderation from the dashboard
 

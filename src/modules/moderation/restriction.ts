@@ -11,7 +11,7 @@ import { changeMember, readMember } from "./member-status"
  * the one in force. What a person decides replaces it, so it does not come through here.
  */
 
-export type MemberApi = Pick<Api, "getChatMember" | "restrictChatMember">
+export type MemberApi = Pick<Api, "getChat" | "getChatMember" | "restrictChatMember">
 
 export const SEND_PERMISSIONS = [
   "can_send_messages",
@@ -38,21 +38,30 @@ export type Restriction = ChatMemberRestricted | "banned" | null
 /** What was in force and stayed, so an automatic mute was not applied. */
 export type KeptRestriction = {
   chatId: number
-  /** `limit` still lets the account write text. */
+  /** `mute` leaves nothing of what the group lets everyone send, `limit` something. */
   kind: "ban" | "mute" | "limit"
   /** When it ends; null if never, or for a ban. */
   until: Date | null
 }
 
 export type AutomaticMuteOptions = {
-  /** Whether the mute replaces a limit that lets the account write text even if it ends later. */
-  replacesLimit?: (limit: ChatMemberRestricted) => boolean
-  /** An earlier status of the member, for when it cannot be read again; undefined if there is none. */
-  lastKnown?: ChatMember | null
+  /**
+   * For the campaign guard, whose mute is always full: a limit that ends later extends the mute to its own end instead
+   * of staying, unless this recognizes it as a hold of the guard.
+   */
+  isOwnHold?: (limit: ChatMemberRestricted) => boolean
+}
+
+export type AutomaticMute = {
+  /** What stays in force instead of the mute; null if the account is now muted. */
+  kept: KeptRestriction | null
+  /** When the mute applied ends, in Unix time; undefined if never. */
+  until?: number
 }
 
 export const nowSeconds = () => Math.floor(Date.now() / 1000)
 export const endOf = (restriction: ChatMemberRestricted) => restriction.until_date || Number.POSITIVE_INFINITY
+const dateOf = (end: number) => (Number.isFinite(end) ? new Date(end * 1000) : null)
 
 /** The restriction in a member status. An expired one counts as none. */
 function restrictionOf(member: ChatMember | null): Restriction {
@@ -69,64 +78,69 @@ export async function restrictionInForce(api: MemberApi, chatId: number, userId:
 // An unmute does not give back link previews, so an account without them only is not restricted.
 const LIMITING_PERMISSIONS = SEND_PERMISSIONS.filter((name) => name !== "can_add_web_page_previews")
 
-/** Whether a restriction takes away anything that an unmute gives back. */
-export function limitsSending(restriction: ChatMemberRestricted): boolean {
-  return LIMITING_PERMISSIONS.some((name) => !restriction[name])
-}
+/**
+ * How much a restriction takes away of what the group lets everyone send. What the group denies to everyone does not
+ * count: Telegram clients also save it in the restriction of a member, where it stays after an unmute.
+ */
+async function sendingLimit(
+  api: MemberApi,
+  chatId: number,
+  restriction: ChatMemberRestricted
+): Promise<"none" | "some" | "all"> {
+  if (LIMITING_PERMISSIONS.every((name) => !restriction[name])) return "all"
+  if (LIMITING_PERMISSIONS.every((name) => restriction[name])) return "none"
 
-/** Whether a full mute until `end` neither loosens nor shortens the restriction in force. */
-function mayMute(
-  current: ChatMemberRestricted,
-  end: number,
-  replacesLimit: AutomaticMuteOptions["replacesLimit"]
-): boolean {
-  if (!limitsSending(current)) return true
-  if (current.can_send_messages && replacesLimit?.(current)) return true
-  if (LIMITING_PERMISSIONS.some((name) => current[name])) return endOf(current) <= end
-  return endOf(current) + NEGLIGIBLE_SECONDS < end
+  // Only a partial limit depends on the group. Read each time, because the group can change it.
+  const { permissions } = await api.getChat(chatId).catch((error: unknown) => {
+    logger.warn({ error, chatId }, "[Moderation] cannot read what a group denies to everyone; taking it for a limit")
+    return { permissions: undefined }
+  })
+  const allowed = LIMITING_PERMISSIONS.filter((name) => permissions?.[name] ?? true)
+  if (allowed.every((name) => restriction[name])) return "none"
+  return allowed.some((name) => restriction[name]) ? "some" : "all"
 }
 
 /**
- * Mutes an account on the bot's own initiative, unless what is in force is stricter or lasts longer. If that cannot be
- * read, it goes by the last known status, and mutes when there is none. Throws if Telegram refuses the mute.
+ * Mutes an account on the bot's own initiative, unless what is in force is stricter or lasts longer. Throws without
+ * changing anything if that cannot be read, or if Telegram refuses the mute.
  *
  * @param until when the mute ends, in Unix time; undefined if never
- * @returns the restriction that stays, or null if the account is now muted as asked
  */
 export async function muteAutomatically(
   api: MemberApi,
   chatId: number,
   userId: number,
   until: number | undefined,
-  { replacesLimit, lastKnown }: AutomaticMuteOptions = {}
-): Promise<KeptRestriction | null> {
+  { isOwnHold }: AutomaticMuteOptions = {}
+): Promise<AutomaticMute> {
   return changeMember(chatId, userId, async () => {
-    const member = await readMember(api, chatId, userId).catch((error: unknown) => {
-      logger.warn({ error, chatId, userId }, "[Moderation] cannot read the restriction in force before a mute")
-      return lastKnown ?? null
-    })
-    const current = restrictionOf(member)
-    if (current === "banned") return { chatId, kind: "ban", until: null }
-    if (current && !mayMute(current, until ?? Number.POSITIVE_INFINITY, replacesLimit)) {
-      return {
-        chatId,
-        kind: current.can_send_messages ? "limit" : "mute",
-        until: current.until_date ? new Date(current.until_date * 1000) : null,
+    const current = await restrictionInForce(api, chatId, userId)
+    if (current === "banned") return { kept: { chatId, kind: "ban", until: null } }
+
+    let end = until ?? Number.POSITIVE_INFINITY
+    if (current && !isOwnHold?.(current)) {
+      const limit = await sendingLimit(api, chatId, current)
+      const currentEnd = endOf(current)
+      if (limit === "all" && currentEnd + NEGLIGIBLE_SECONDS >= end)
+        return { kept: { chatId, kind: "mute", until: dateOf(currentEnd) } }
+      if (limit === "some" && currentEnd > end) {
+        if (!isOwnHold) return { kept: { chatId, kind: "limit", until: dateOf(currentEnd) } }
+        end = currentEnd
       }
     }
 
     // Waiting for the queue or for Telegram may have used up most of a short mute.
-    const isTooShort = until !== undefined && until < nowSeconds() + SHORTEST_SAFE_SECONDS
-    await api.restrictChatMember(chatId, userId, RestrictPermissions.mute, {
-      until_date: isTooShort ? nowSeconds() + MIN_RESTRICTION_SECONDS : until,
-    })
-    return null
+    if (end < nowSeconds() + SHORTEST_SAFE_SECONDS) end = nowSeconds() + MIN_RESTRICTION_SECONDS
+    const until_date = Number.isFinite(end) ? end : undefined
+    await api.restrictChatMember(chatId, userId, RestrictPermissions.mute, { until_date })
+    return { kept: null, until: until_date }
   })
 }
 
 /**
  * Tells an account when it can write again after an automatic mute.
  *
+ * @param kept what stayed instead of the mute, if anything
  * @param retry what to say when the mute was applied
  */
 export function writeAgainNotice(kept: KeptRestriction | null | undefined, retry: string): string | undefined {

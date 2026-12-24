@@ -2,7 +2,6 @@ import type { ChatMemberRestricted, ChatPermissions } from "grammy/types"
 import { changeMember } from "@/modules/moderation/member-status"
 import {
   endOf,
-  limitsSending,
   type MemberApi,
   MIN_RESTRICTION_SECONDS,
   nowSeconds,
@@ -144,21 +143,6 @@ export async function liftFirstPostHold(
     if (!isTextOnlyHold(current, maxSeconds)) return
     await api.restrictChatMember(chatId, userId, RestrictPermissions.unmute)
   })
-}
-
-/**
- * When the restriction that a quarantine must not shorten ends, in Unix time: `Infinity` if never, null if there is none.
- * A text-only hold of the guard, which lasts at most `holdSeconds`, does not count.
- */
-export async function restrictedUntil(
-  api: MemberApi,
-  chatId: number,
-  userId: number,
-  holdSeconds: number
-): Promise<number | null> {
-  const current = await restrictionInForce(api, chatId, userId)
-  if (current === null || current === "banned" || !limitsSending(current)) return null
-  return isTextOnlyHold(current, holdSeconds) ? null : endOf(current)
 }
 
 export function muteEnd(restriction: Restriction): number | null {
