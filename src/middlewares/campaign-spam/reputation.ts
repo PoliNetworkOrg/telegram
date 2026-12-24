@@ -228,6 +228,7 @@ export type CampaignActorMutations = {
   /** Whether some card can still be decided, including those of versions that stored no open review. */
   hasCurrentReview(chatId: number): Promise<boolean>
   isCurrentReview(chatId: number, reviewId: string): Promise<boolean>
+  isDenied(): Promise<boolean>
   /** Updates what the undecided review groups, leaving its card and its lifetime as they are. */
   updateOpenReview(chatId: number, openReview: CampaignOpenReview): Promise<void>
   /** Makes a review the only decidable one, together with the attempts it groups when it has any. */
@@ -636,6 +637,10 @@ export class CampaignReputation {
         isCurrentReview: async (chatId, reviewId) => {
           await assertOwned()
           return this.isCurrentReviewUnlocked(chatId, actor.id, reviewId)
+        },
+        isDenied: async () => {
+          await assertOwned()
+          return (await this.client.exists(this.userKey("user", actor.id))) > 0
         },
         markCurrentReview: async (chatId, reviewId, openReview) => {
           await assertOwned()

@@ -193,6 +193,19 @@ export class TgLogger extends Module<ModuleShared> {
     return evidenceIds?.[0] ?? null
   }
 
+  /** Saves the text and source of a message that could not be forwarded. */
+  public async logUnforwardedEvidence(message: Message, reason: string, text: string | null): Promise<void> {
+    const maxLength = 3500 // Leave room for the source and reason within Telegram's message limit.
+    const excerpt =
+      text && text.length > maxLength ? `${text.slice(0, maxLength).replace(/[\uD800-\uDBFF]$/, "")}…` : text
+    await this.log(
+      this.topics.actionRequired,
+      `Message could not be forwarded\n${reason}\nChat ${message.chat.id}, message ${message.message_id}` +
+        `${message.from ? `, sender ${message.from.id}` : ""}\n\n${excerpt || "(No message text)"}`,
+      { parse_mode: undefined }
+    )
+  }
+
   /** Removes preserved evidence that no moderation item refers to. */
   public async discardEvidence(evidenceId: number): Promise<void> {
     await this.shared.api.deleteMessage(this.groupId, evidenceId).catch((error: unknown) => {

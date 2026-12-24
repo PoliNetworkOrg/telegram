@@ -34,6 +34,7 @@ const { calls, moderationItems, mutations, storedMessage, tgLogger } = vi.hoiste
     },
     mutations: {
       assertOwned: vi.fn(async () => {}),
+      isDenied: vi.fn(async () => false),
       openReview: vi.fn(async (): Promise<CampaignOpenReview | null> => null),
       markCurrentReview: track("markCurrentReview", undefined),
       updateOpenReview: vi.fn(async (_chatId: number, _review: CampaignOpenReview) => {}),

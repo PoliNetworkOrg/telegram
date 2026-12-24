@@ -103,9 +103,10 @@ the text-only restriction, which does not come back when the mute ends or when t
 Joining again, even under another name, never loosens the hold of an undecided review.
 
 The guard runs one operation per account at a time, across all chats, and the next one waits for it for a few seconds. A
-message already found suspicious is deleted even if its operation fails. One written before a moderator released the
-account is only deleted, with a copy in the topic: it does not mute the account again. `Confirm BanAll` and `Release` do
-not wait: they ask to try again.
+message already found suspicious is deleted even if its operation fails. A message written before a moderator released
+the account, or waiting for the account while it was confirmed, is deleted without a new mute or review card. The bot
+forwards those messages to the action-required topic, or posts their text there if forwarding fails. `Confirm BanAll`
+and `Release` ask the moderator to try again when the account is busy.
 
 Telegram keeps one restriction per member, so the guard replaces the one in force, whoever set it, only with a stricter
 or longer one. A mute already in force stays when it ends later than the mute of the level, and instead of the text-only
@@ -155,8 +156,12 @@ force, whoever set it, when it is stricter or lasts longer. They all go through 
   review: that always mutes the account, until the limit would have ended, or with no end if the limit is permanent.
 - A ban or a kick stays. A restriction outlives leaving the group, so it also counts for accounts that left.
 - What the group denies to everyone is not a limit on the account. The bot reads the group's permissions only for an
-  account that lacks some of them and has others. If they cannot be read, every missing one counts as a limit.
+  account that lacks some of them and has others. If the group is closed to everyone, the bot still counts the account's
+  own limits. If group permissions cannot be read, ordinary automatic mutes keep a longer partial limit and campaign
+  quarantines use their usual duration.
 - When the restriction cannot be read, the bot changes nothing and logs it.
+
+This check covers sending permissions. Automatic mutes can replace limits on link previews, reactions, invites and pins.
 
 The message is deleted in any case. When the mute is not needed, the log says what stays and until when, no notice
 promises a different end, and no mute is added to the audit log. `/mute`, `/tmute`, `/unmute`, the buttons of the cards,

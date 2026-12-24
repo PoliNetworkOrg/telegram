@@ -7,8 +7,9 @@ import { changeMember, readMember } from "./member-status"
 
 /**
  * Telegram keeps a single restriction per member, whoever set it, so each new one replaces the last. What the bot
- * restricts on its own goes through here or through the holds of the campaign-spam guard, and never loosens or shortens
- * the one in force. What a person decides replaces it, so it does not come through here.
+ * restricts on its own goes through here or through the holds of the campaign-spam guard. This check compares sending
+ * permissions, excluding link previews and reactions. Invites and pins are outside its scope too. What a person decides
+ * replaces the restriction, so it does not come through here.
  */
 
 export type MemberApi = Pick<Api, "getChat" | "getChatMember" | "restrictChatMember">
@@ -86,16 +87,19 @@ async function sendingLimit(
   api: MemberApi,
   chatId: number,
   restriction: ChatMemberRestricted
-): Promise<"none" | "some" | "all"> {
+): Promise<"none" | "some" | "all" | "unknown"> {
   if (LIMITING_PERMISSIONS.every((name) => !restriction[name])) return "all"
   if (LIMITING_PERMISSIONS.every((name) => restriction[name])) return "none"
 
   // Only a partial limit depends on the group. Read each time, because the group can change it.
   const { permissions } = await api.getChat(chatId).catch((error: unknown) => {
-    logger.warn({ error, chatId }, "[Moderation] cannot read what a group denies to everyone; taking it for a limit")
+    logger.warn({ error, chatId }, "[Moderation] cannot read what a group denies to everyone")
     return { permissions: undefined }
   })
-  const allowed = LIMITING_PERMISSIONS.filter((name) => permissions?.[name] ?? true)
+  if (!permissions) return "unknown"
+  const allowed = LIMITING_PERMISSIONS.filter((name) => permissions[name] ?? true)
+  // A group-wide mute can be lifted while the member's own limit is still in force.
+  if (allowed.length === 0) return "some"
   if (allowed.every((name) => restriction[name])) return "none"
   return allowed.some((name) => restriction[name]) ? "some" : "all"
 }
@@ -124,9 +128,9 @@ export async function muteAutomatically(
       const currentEnd = endOf(current)
       if (limit === "all" && currentEnd + NEGLIGIBLE_SECONDS >= end)
         return { kept: { chatId, kind: "mute", until: dateOf(currentEnd) } }
-      if (limit === "some" && currentEnd > end) {
+      if ((limit === "some" || limit === "unknown") && currentEnd > end) {
         if (!isOwnHold) return { kept: { chatId, kind: "limit", until: dateOf(currentEnd) } }
-        end = currentEnd
+        if (limit === "some") end = currentEnd
       }
     }
 
