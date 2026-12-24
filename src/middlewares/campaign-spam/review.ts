@@ -4,6 +4,8 @@ import { logger } from "@/logger"
 import { modules } from "@/modules"
 import { Moderation, moderatorFor } from "@/modules/moderation"
 import type { Moderator } from "@/modules/moderation/types"
+import type { ItemChange } from "@/modules/moderation-items"
+import { ITEM_MENU } from "@/modules/moderation-items/contract"
 import type { Context } from "@/utils/types"
 import { CAMPAIGN_REVIEW_RETENTION_SECONDS, campaignActorFromUser } from "./reputation"
 import { campaignTranslationUrl, resolvedCampaignReviewCard } from "./review-card"
@@ -73,11 +75,31 @@ async function resolveReviewCard(ctx: CallbackCtx<Context>, action: string): Pro
   await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
 }
 
-const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<string>(
-  "campaign-spam-review",
+const ALREADY_DECIDED = {
+  deleteData: true,
+  feedback: "This review was already decided",
+  outcome: { outcome: "handled" },
+} as const
+
+/**
+ * The member under review, so that a review never overlaps with another action on the same user. A review that cannot
+ * be opened has no target: its button reports that, after authorizing the reviewer.
+ */
+function reviewTargetId(payload: string): number | null {
+  try {
+    return openCampaignSpamReview(payload, campaignSpamConfig.fingerprintSecret).target.id
+  } catch {
+    return null
+  }
+}
+
+const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<string, ItemChange>(
+  ITEM_MENU.campaign_review,
+  reviewTargetId,
   [
     [
       {
+        id: "confirm",
         text: "🚨 Confirm BanAll",
         cb: async ({ data: payload, ctx }) => {
           const access = await authorizeAndOpenReview(ctx, payload, "confirm")
@@ -88,7 +110,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
           try {
             const claim = await campaignSpamReputation.claimReviewOperation(data.reviewId)
             if (claim.status === "completed") {
-              return { deleteData: true, feedback: "This review was already decided" }
+              return ALREADY_DECIDED
             }
             if (claim.status === "busy") return { feedback: "This review is being processed" }
             reviewToken = claim.token
@@ -97,7 +119,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
             return { feedback: "Review state is temporarily unavailable" }
           }
 
-          let outcome: { completed: boolean; feedback: string }
+          let outcome: { completed: boolean; feedback: string; superseded?: boolean }
           const actor = campaignActorFromUser(data.target)
           try {
             await campaignSpamReputation.assertReviewOperation(data.reviewId, reviewToken)
@@ -107,7 +129,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
                 campaignSpamReputation.assertReviewOperation(data.reviewId, reviewToken),
               ])
               if (!(await mutations.isCurrentReview(data.chat.id, data.reviewId))) {
-                return { completed: true, feedback: "A newer review superseded this item" }
+                return { completed: true, feedback: "A newer review superseded this item", superseded: true }
               }
               const localBan = await Moderation.ban(
                 data.target,
@@ -167,7 +189,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
                   campaignSpamReputation.assertReviewOperation(data.reviewId, reviewToken),
                   campaignSpamReputation.assertBanAllOperation(data.target.id, claim.token),
                 ])
-                if (!result.started) {
+                if (!result.started && !result.alreadyBanned) {
                   await campaignSpamReputation.releaseBanAllOperation(data.target.id, claim.token)
                   return { completed: false, feedback: result.message }
                 }
@@ -175,7 +197,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
                 const recorded = await campaignSpamReputation.completeBanAllOperation(data.target.id, claim.token)
                 if (!recorded) logger.warn({ actorId: data.target.id }, "[CampaignSpam] BanAll lease expired")
                 await mutations.clearCurrentReview(data.chat.id, data.reviewId)
-                return { completed: true, feedback: "BanAll started" }
+                return { completed: true, feedback: result.started ? "BanAll started" : "BanAll was already in force" }
               } catch (error) {
                 await campaignSpamReputation.releaseBanAllOperation(data.target.id, claim.token).catch(() => {})
                 throw error
@@ -215,10 +237,15 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
             "[CampaignSpam] Moderator confirm review completed"
           )
           await resolveReviewCard(ctx, outcome.feedback)
-          return { deleteData: true, feedback: outcome.feedback }
+          return {
+            deleteData: true,
+            feedback: outcome.feedback,
+            outcome: { outcome: outcome.superseded ? "superseded" : "confirmed" },
+          }
         },
       },
       {
+        id: "release",
         text: "✅ Release",
         cb: async ({ data: payload, ctx }) => {
           const access = await authorizeAndOpenReview(ctx, payload, "release")
@@ -229,7 +256,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
           try {
             const claim = await campaignSpamReputation.claimReviewOperation(data.reviewId)
             if (claim.status === "completed") {
-              return { deleteData: true, feedback: "This review was already decided" }
+              return ALREADY_DECIDED
             }
             if (claim.status === "busy") return { feedback: "This review is being processed" }
             reviewToken = claim.token
@@ -299,21 +326,31 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
           const feedback =
             releaseResult === "stale" ? "A newer review or confirmation superseded this item" : "Member released"
           await resolveReviewCard(ctx, feedback)
-          return { deleteData: true, feedback }
+          return {
+            deleteData: true,
+            feedback,
+            outcome: { outcome: releaseResult === "stale" ? "superseded" : "released" },
+          }
         },
       },
     ],
   ],
   undefined,
-  { ttlSeconds: CAMPAIGN_REVIEW_RETENTION_SECONDS }
+  {
+    ttlSeconds: CAMPAIGN_REVIEW_RETENTION_SECONDS,
+    onOutcome: (keyboardId, outcome, ctx) => modules.get("moderationItems").settle(keyboardId, outcome, ctx),
+  }
 )
 
 /**
  * Creates a review keyboard whose persisted callback state is authenticated and encrypted. Text in a script
  * moderators may not read also gets a translation button.
  */
-export async function campaignSpamReviewKeyboard(review: CampaignSpamReview, reviewedText: string) {
-  const keyboard = await campaignSpamReviewMenu(sealCampaignSpamReview(review, campaignSpamConfig.fingerprintSecret))
+export async function campaignSpamReviewKeyboard(review: CampaignSpamReview, reviewedText: string, keyboardId: string) {
+  const keyboard = await campaignSpamReviewMenu(
+    sealCampaignSpamReview(review, campaignSpamConfig.fingerprintSecret),
+    keyboardId
+  )
   const translationUrl = campaignTranslationUrl(reviewedText)
   return translationUrl ? keyboard.row().url("🌐 Translate", translationUrl) : keyboard
 }

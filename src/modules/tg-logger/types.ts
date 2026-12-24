@@ -1,4 +1,4 @@
-import type { GrammyError, HttpError } from "grammy"
+import { GrammyError, HttpError } from "grammy"
 import type { Chat, Message, User } from "grammy/types"
 
 export type BanAllLog = {
@@ -32,6 +32,14 @@ export type ExceptionLog =
       type: "UNKNOWN"
       error: unknown
     }
+
+/** Picks the report that fits a caught error. */
+export function toExceptionLog(error: unknown): ExceptionLog {
+  if (error instanceof GrammyError) return { type: "BOT_ERROR", error }
+  if (error instanceof HttpError) return { type: "HTTP_ERROR", error }
+  if (error instanceof Error) return { type: "GENERIC", error }
+  return { type: "UNKNOWN", error }
+}
 
 export type GroupLinkRegenerationFailure = {
   telegramId: number
