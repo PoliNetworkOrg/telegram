@@ -111,6 +111,10 @@ describe("checkForAllowedLinks: invite links", () => {
     "mailto:studente@mail.polimi.it",
     "user:pass@example.com/+SpamCode",
     "tg:resolve?domain=polinetwork",
+    "tg://join?invite=%EF%BB%BFAbCdEfGh123",
+    "https://t.me//x/+AbCdEfGh123",
+    "https://t.me//polinetwork/12",
+    "tg://resolve?domain=joinchat&dom%61in=polinetwork&appname=AbCdEfGh123&x=%",
   ])("allows %s", async (text) => {
     await expect(checkForAllowedLinks([text])).resolves.toBe(true)
   })
@@ -235,6 +239,18 @@ describe("checkForAllowedLinks: invite links", () => {
     "a:b@\uff54.me/+SpamCode",
     "a:b@discord\ufeff.gg/abc",
     "tg:join@x?invite=SpamCode",
+    "tg://join?invite=%EF%BB%BFSpamCode",
+    "tg://join?invite=\ufeffSpamCode",
+    "tg://addlist?%EF%BB%BFslug=SpamCode",
+    "tg://resolve?domain=%EF%BB%BF%2BSpamCode",
+    "https://t.me//x/+SpamCode",
+    "https://t.me/s//x/joinchat/SpamCode",
+    "https://t.me//x%2Fy/+SpamCode",
+    "tg://resolve?domain=%2Fx&appname=joinchat%2FSpamCode",
+    "tg://resolve?domain=joinchat&dom%61in=polinetwork&appname=SpamCode&x=%",
+    "tg://resolve?domain=joinchat&dom%61in=%FF&appname=AbCdEfGh123&appname=SpamCode?%FF&x=%",
+    "tg://resolve?domain=/x%23&appname=joinchat/SpamCode&x=%",
+    "tg://boost?domain=/x%23/joinchat/SpamCode&x=%",
   ])("refuses %s", async (text) => {
     await expect(checkForAllowedLinks([text])).resolves.toBe(false)
   })

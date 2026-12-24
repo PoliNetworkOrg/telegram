@@ -20,6 +20,12 @@ const SCHEME_AND_HOST = /^[a-z][a-z\d+-]*:\/\//i
 /** A `.` or `..` path segment, also escaped: a browser removes it, Telegram's apps keep it. */
 const DOT_SEGMENT = /(?<=[/\\])(?:\.|%2e){1,2}(?=[/\\?#]|$)/gi
 
+/** What Telegram for iOS skips at the start of a path: `//x`, also after `/s`. */
+const IOS_SKIPPED = /^\/(?:s\/)?\/[^/]*(?=\/)/
+
+/** U+FEFF at the start, also escaped. */
+const BYTE_ORDER_MARK = /^(?:\ufeff|%EF%BB%BF)/i
+
 /** `t.me/+<phone number>` opens a chat with that person. */
 const PHONE_NUMBER = /^\d{1,15}$/
 
@@ -73,8 +79,10 @@ function urlInvites(url: URL, nested: boolean): Invite[] {
   const pathAfterName = `/${host.split(".")[0]}${path}`
 
   if (TELEGRAM_HOSTS.some(on)) {
-    // Telegram for Android opens `<name>.t.me/<path>` as `t.me/<name>/<path>`
-    return [path, pathAfterName].flatMap(telegramPathInvite)
+    // Telegram for Android opens `<name>.t.me/<path>` as `t.me/<name>/<path>`, and Telegram for iOS takes the `//x` of
+    // `t.me//x/<path>` for a host and opens `t.me/<path>`
+    const pathAfterSkipped = decodeEscapes(url.pathname.replace(IOS_SKIPPED, ""))
+    return [path, pathAfterName, pathAfterSkipped].flatMap(telegramPathInvite)
   }
   // it also only looks at how the host starts, so it opens `joinchat.t.me.example.com/<code>` as well
   if (/^(?:joinchat|addlist|folder)\.t\.me/.test(host)) return telegramPathInvite(pathAfterName)
@@ -105,9 +113,17 @@ function telegramPathInvite(path: string): Invite[] {
 function telegramAppInvites(url: URL): Invite[] {
   // Android only looks at how the action starts
   const action = decodeEscapes(`${url.hostname}${url.pathname}`).replace(/^\/+/, "").toLowerCase()
+  const escaped = url.search.slice(1).split("&").filter(Boolean)
+  const params = [...url.searchParams].map(([name, value], i) => param(name, value, escaped[i]))
+  // when a character of the link is not valid in a URL, iOS decodes no escape of the parameters: for the `t.me` links
+  // it makes, they are also read as they are written
+  const written = escaped.map((text) => {
+    const [name, ...value] = text.split("=")
+    return param(name, value.join("="), text)
+  })
   // all of them, in any case: the apps differ on which one they read
-  const values = (key: string) =>
-    [...url.searchParams].filter(([name]) => name.toLowerCase() === key).map(([, value]) => value)
+  const values = (key: string, from = params) =>
+    from.filter(({ name }) => name.toLowerCase() === key).map(({ value }) => value)
 
   if (action.startsWith("join")) return values("invite").flatMap(telegramInvite)
   if (action.startsWith("addlist")) return values("slug").flatMap(telegramInvite)
@@ -115,17 +131,25 @@ function telegramAppInvites(url: URL): Invite[] {
   // reading only that one also keeps a message full of them fast. It skips every value whose escapes are not valid
   // UTF-8, so the link is read once with those values and once without: never a mix of the two
   if (action.startsWith("resolve")) {
-    const escaped = url.search.slice(1).split("&").filter(Boolean)
-    const params = [...url.searchParams].map(([name, value], i) => ({ name, value, escaped: escaped[i] }))
-    const paths = [() => true, hasValidEscapes].flatMap((isRead) => {
+    const read = (from: Param[], isRead: (escaped: string) => boolean = () => true) => {
       const last = (key: string) =>
-        params.findLast((param) => param.name === key && param.value !== "" && isRead(param.escaped))?.value ?? ""
+        from.findLast((param) => param.name === key && param.value !== "" && isRead(param.escaped))?.value ?? ""
       return [`+${last("phone")}`, `${last("domain")}/${last("appname")}`]
-    })
+    }
+    const paths = [...read(params), ...read(params, hasValidEscapes), ...read(written)]
     return [...new Set(paths)].flatMap(telegramLinkInvites)
   }
-  if (action.startsWith("boost")) return values("domain").flatMap(telegramLinkInvites)
+  if (action.startsWith("boost")) {
+    return [...values("domain"), ...values("domain", written)].flatMap(telegramLinkInvites)
+  }
   return []
+}
+
+type Param = { name: string; value: string; escaped: string }
+
+/** A parameter of a `tg:` link. iOS drops a U+FEFF that starts a name or a value. */
+function param(name: string, value: string, escaped: string): Param {
+  return { name: name.replace(BYTE_ORDER_MARK, ""), value: value.replace(BYTE_ORDER_MARK, ""), escaped }
 }
 
 /** Whether the escapes decode to valid UTF-8. A `%` that starts no escape is a plain character. */
