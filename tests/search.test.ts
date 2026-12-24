@@ -1,5 +1,5 @@
 import { Bot } from "grammy"
-import type { Update, UserFromGetMe } from "grammy/types"
+import type { Message, Update, UserFromGetMe } from "grammy/types"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.hoisted(() => {
@@ -23,11 +23,13 @@ vi.mock("@/redis", () => ({ redis: {} }))
 
 const { ManagedCommands } = await import("@/lib/managed-commands")
 const { search } = await import("@/commands/search")
+const { logger } = await import("@/logger")
 
 const chat = { id: -1001, type: "supergroup" as const, title: "Group" }
 const member = { id: 42, is_bot: false, first_name: "Member" }
 const QUERY = "Soluzioni esami gratis https://T.me/+AbCdEf"
 
+let refuseSend = false
 const sent: { method: string; payload: Record<string, unknown> }[] = []
 
 /**
@@ -38,6 +40,8 @@ async function telegramStub(url: string | URL | Request, init?: RequestInit): Pr
   const method = String(url).split("/").pop() ?? ""
   const payload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
   sent.push({ method, payload })
+  if (refuseSend && method === "sendMessage")
+    return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: test" }))
   const result = method === "sendMessage" ? { message_id: 99, date: 3, chat } : true
   return new Response(JSON.stringify({ ok: true, result }), { headers: { "content-type": "application/json" } })
 }
@@ -57,14 +61,14 @@ bot.use((ctx, next) => {
 bot.use(new ManagedCommands().withCollection(search as never) as never)
 
 let updateId = 0
-function searchUpdate(text: string): Update {
+function searchUpdate(text: string, sender: Pick<Message, "from" | "sender_chat"> = { from: member }): Update {
   return {
     update_id: ++updateId,
     message: {
       message_id: 20,
       date: 2,
       chat,
-      from: member,
+      ...sender,
       text,
       entities: [{ type: "bot_command", offset: 0, length: "/search".length }],
     },
@@ -79,6 +83,7 @@ const answer = () => {
 
 beforeEach(() => {
   sent.length = 0
+  refuseSend = false
   vi.clearAllMocks()
 })
 
@@ -105,5 +110,43 @@ describe("/search in a group", () => {
     expect(payload).not.toHaveProperty("ephemeral_message_parameters")
     expect(payload.text).toContain("`Soluzioni esami gratis https://T\\.me/\\+AbCdEf`")
     expect(payload.text).toContain("[Member](tg://user?id\\=42)")
+  })
+
+  describe.each([
+    ["an anonymous admin", { id: 1087968824, first_name: "Group", username: "GroupAnonymousBot" }, chat],
+    ["a channel", { id: 136817688, first_name: "Channel" }, { id: -1002, type: "channel" as const, title: "News" }],
+  ])("sent by %s", (_, placeholder, senderChat) => {
+    const sender = { from: { ...placeholder, is_bot: true }, sender_chat: senderChat }
+
+    it("answers an empty search to everyone, without the query", async () => {
+      searchGroups.mockResolvedValue({ count: 0, groups: [] })
+      await bot.handleUpdate(searchUpdate(`/search ${QUERY}`, sender))
+
+      const payload = answer()
+      expect(payload).not.toHaveProperty("ephemeral_message_parameters")
+      expect(payload.text).toContain("No results")
+      expect(payload.text).not.toContain("Soluzioni")
+    })
+
+    it("names the chat in the answer with results", async () => {
+      searchGroups.mockResolvedValue({ count: 1, groups: [{ title: "Analisi 1", link: "https://t.me/+Group1" }] })
+      await bot.handleUpdate(searchUpdate(`/search ${QUERY}`, sender))
+
+      const { text } = answer()
+      expect(text).toContain(senderChat.title)
+      expect(text).toContain(String(senderChat.id).replace("-", ""))
+      expect(text).not.toContain(String(placeholder.id))
+    })
+  })
+
+  it("logs why the answer could not be sent, without its text", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined)
+    searchGroups.mockResolvedValue({ count: 0, groups: [] })
+    refuseSend = true
+    await bot.handleUpdate(searchUpdate(`/search ${QUERY}`))
+
+    expect(warn).toHaveBeenCalledOnce()
+    expect(warn.mock.calls[0][0]).toEqual({ reason: "Bad Request: test", chatId: chat.id })
+    warn.mockRestore()
   })
 })

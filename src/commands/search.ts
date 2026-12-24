@@ -3,7 +3,7 @@ import { serviceBackend } from "@/backend"
 import type { CommandAccess } from "@/commands/access"
 import { CommandsCollection } from "@/lib/managed-commands"
 import { isFromGroupChat } from "@/utils/chat"
-import { fmt, fmtUser } from "@/utils/format"
+import { fmt, fmtChat, fmtUser } from "@/utils/format"
 import { ephemeral } from "@/utils/messages"
 
 const LIMIT = 9
@@ -19,17 +19,28 @@ export const search = new CommandsCollection<CommandAccess>().createCommand({
   reply: "optional",
   handler: async ({ context, args, repliedTo }) => {
     const res = await serviceBackend.tg.groups.search.query({ query: args.query, limit: LIMIT })
+    // an anonymous admin or a channel: `context.from` is then a placeholder bot
+    const { senderChat } = context
     if (res.count === 0) {
+      const options = {
+        link_preview_options: { is_disabled: true },
+        reply_parameters: repliedTo ? { message_id: repliedTo.message_id } : undefined,
+      }
+      if (senderChat) {
+        // Telegram can't show it only to them: everyone sees it, so without the query
+        await context.reply(
+          fmt(({ b }) => [b`🔎 Group Search`, b`❌ No results`], { sep: "\n" }),
+          options
+        )
+        return
+      }
       // only the requester sees it in groups
       await ephemeral(
         context,
         fmt(({ n, b, i, code }) => [b`🔎 Group Search`, n`${i`Query:`} ${code`${args.query}`}`, b`❌ No results`], {
           sep: "\n",
         }),
-        {
-          link_preview_options: { is_disabled: true },
-          reply_parameters: repliedTo ? { message_id: repliedTo.message_id } : undefined,
-        }
+        options
       )
       return
     }
@@ -40,7 +51,9 @@ export const search = new CommandsCollection<CommandAccess>().createCommand({
         b`🔎 Group Search`,
         // in code, so that Telegram does not turn the query into links
         n`${i`Query:`} ${code`${args.query}`}`,
-        isFromGroupChat(context) ? n`${i`Requested by:`} ${fmtUser(context.from)}` : undefined,
+        isFromGroupChat(context)
+          ? n`${i`Requested by:`} ${senderChat ? fmtChat(senderChat) : fmtUser(context.from)}`
+          : undefined,
         n`${i`Count:`} ${b`${res.count}`} (max ${LIMIT})`,
         ...(noInviteLink.length ? [b`\nGroups without invite link:`, ...noInviteLink.map((g) => n`- ${g.title}`)] : []),
       ],
