@@ -1,5 +1,5 @@
 import { Bot } from "grammy"
-import type { Message, Update, UserFromGetMe } from "grammy/types"
+import type { Chat, Update, User, UserFromGetMe } from "grammy/types"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.hoisted(() => {
@@ -61,7 +61,7 @@ bot.use((ctx, next) => {
 bot.use(new ManagedCommands().withCollection(search as never) as never)
 
 let updateId = 0
-function searchUpdate(text: string, sender: Pick<Message, "from" | "sender_chat"> = { from: member }): Update {
+function searchUpdate(text: string, sender: { from: User; sender_chat?: Chat } = { from: member }): Update {
   return {
     update_id: ++updateId,
     message: {
