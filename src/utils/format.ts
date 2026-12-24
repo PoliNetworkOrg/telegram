@@ -156,6 +156,11 @@ export function fmtChat(chat: Chat, inviteLink?: string): string {
   return formatters.n`${inviteLink && chat.title ? formatters.link(chat.title, inviteLink) : chat.title} [${formatters.code`${chat.id}`}]`
 }
 
+/** A chat that writes in a group. Its title is in code, so that Telegram does not make a link of what it contains. */
+export function fmtSenderChat(chat: Chat): string {
+  return formatters.n`${formatters.code`${chat.title ?? "[no-name]"}`} [${formatters.code`${chat.id}`}]`
+}
+
 export function fmtDate(date: Date): string {
   return date.toLocaleString("it", {
     year: "numeric",
