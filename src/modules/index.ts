@@ -5,6 +5,7 @@ import { Awaiter } from "@/utils/wait"
 import { AuditLog } from "./audit"
 import { BanAllQueue } from "./moderation/ban-all"
 import { ModerationItems } from "./moderation-items"
+import { ScheduledDeletions } from "./scheduled-deletions"
 import { influxClient } from "./telemetry/influxdb"
 import { TgLogger } from "./tg-logger"
 
@@ -26,6 +27,7 @@ export const modules = new ModuleCoordinator(
     banAll: new BanAllQueue(),
     audit: new AuditLog(),
     moderationItems: new ModerationItems(),
+    scheduledDeletions: new ScheduledDeletions(),
     influx: influxClient,
   },
   async () => {

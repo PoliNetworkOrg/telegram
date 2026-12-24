@@ -417,7 +417,8 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     moderator: Moderator,
     duration: Duration | null,
     messagesToDelete?: Message[],
-    reason?: string
+    reason?: string,
+    options: { notifyInChat?: boolean } = {}
   ): Promise<Result<ModerationOutcome, ModerationError>> {
     return await this.moderate(
       {
@@ -428,6 +429,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
         chat,
         duration: duration ?? undefined,
         reason,
+        notifyInChat: options.notifyInChat,
       },
       messagesToDelete
     )
