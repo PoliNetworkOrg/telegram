@@ -1,5 +1,31 @@
-// scheme (optional) followed by a dotted hostname; also matches scheme-less links like `bit.ly/abc`
-const HOSTNAME_REGEX = /(?:[a-z][a-z0-9+.-]*:\/\/)?((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]*[a-z0-9])/gi
+// a dotted hostname, with or without a scheme in front (`bit.ly/abc`); the lookbehind tries each run of letters, digits
+// and hyphens only from its start, so a long one is not scanned again from every character
+const HOSTNAME_REGEX = /(?=[a-z0-9])(?<![a-z0-9]-*)((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]*[a-z0-9])/gi
+
+/** The longest hostname there is, and a port. */
+const MAX_HOST_LENGTH = 253 + ":65535".length
+
+/**
+ * `new URL()`, or null if the string is not a URL. A host too long to exist is refused first, because converting
+ * thousands of non-Latin characters to punycode is slow. Characters a browser drops from the host do not count.
+ */
+export function parseUrl(link: string): URL | null {
+  const authority = link.match(/^(?:https?|wss?|ftp):[/\\]*([^/\\?#]*)/i)?.[1] ?? ""
+  const host = decodeEscapes(authority.slice(authority.lastIndexOf("@") + 1))
+  if (host.replace(/\p{Default_Ignorable_Code_Point}/gu, "").length > MAX_HOST_LENGTH) return null
+  return URL.parse(link)
+}
+
+/** Escapes that decode to nothing valid become `_`, so the code they are in is not taken for another one. */
+export function decodeEscapes(text: string): string {
+  return text.replace(/(?:%[0-9a-f]{2})+/gi, (escapes) => {
+    try {
+      return decodeURIComponent(escapes)
+    } catch {
+      return decodeURIComponent(escapes.replace(/%[89a-f]./gi, "_"))
+    }
+  })
+}
 
 function normalizeHostname(host: string): string {
   return host.toLowerCase().replace(/^www\./, "")
@@ -13,12 +39,8 @@ export function extractHostnames(input: string): string[] {
   const hosts = new Set<string>()
 
   // well-formed absolute URL, e.g. from entities
-  try {
-    const parsed = new URL(input)
-    if (parsed.hostname) hosts.add(normalizeHostname(parsed.hostname.replace(/\.$/, "")))
-  } catch {
-    // not a standalone URL, fall through to text scanning
-  }
+  const parsed = parseUrl(input)
+  if (parsed?.hostname) hosts.add(normalizeHostname(parsed.hostname.replace(/\.$/, "")))
 
   for (const match of input.matchAll(HOSTNAME_REGEX)) hosts.add(normalizeHostname(match[1]))
   return [...hosts]

@@ -4,6 +4,7 @@ import { fmtDate } from "@/utils/format"
 import type { CampaignSpamReason } from "./classifier"
 import { type CampaignTopic, matchCampaignTopics } from "./lexicon"
 import type { CampaignSpamReviewDraft } from "./review-payload"
+import { type CampaignSuspicion, joinSuspicion, messageSuspicion } from "./suspicion"
 
 /** Together these keep the longest possible card, decision included, within Telegram's 4096 characters. */
 const MAX_MESSAGE_CHARACTERS = 500
@@ -29,9 +30,13 @@ export type CampaignReviewEvidence = {
     undeletedUrl?: string
     edit?: { originalText: string | null; secondsAfterPost: number }
   }
+  /** The level that decided the mute; without it the card rates the reasons itself. */
+  suspicion?: CampaignSuspicion
   attempts?: number
   firstAttemptAt?: number
   mutedUntil?: Date
+  /** A mute found when the account joined, which stays instead of the usual text-only limit. */
+  alreadyMuted?: boolean
   joinedAt?: number | null
   /** How far the same text spread in the last few hours. */
   distinctAuthors?: number
@@ -56,35 +61,10 @@ const TOPIC_DESCRIPTIONS: Record<CampaignTopic, string> = {
   adult: "Advertises sexual encounters",
 }
 
-type Suspicion = "high" | "medium" | "low"
-
-const SUSPICION_LABELS: Record<Suspicion, string> = {
+const SUSPICION_LABELS: Record<CampaignSuspicion, string> = {
   high: "🔴 High suspicion",
   medium: "🟠 Medium suspicion",
   low: "🟡 Low suspicion: a shared name proves little on its own",
-}
-
-const HIGH_SUSPICION_REASONS: ReadonlySet<CampaignSpamReason> = new Set<CampaignSpamReason>([
-  "auto_reply",
-  "campaign_lure",
-  "campaign_profile",
-  "confirmed_profile",
-  "confirmed_signature",
-  "denied_user",
-  "edited_into_spam",
-  "global_burst",
-  "known_button_domain",
-  "known_handle",
-  "known_via_bot",
-  "obfuscated_amount",
-  "obfuscated_text",
-  "slow_flood",
-])
-
-function suspicionOf(reasons: readonly CampaignSpamReason[], evidence: CampaignReviewEvidence): Suspicion {
-  if (reasons.some((reason) => HIGH_SUSPICION_REASONS.has(reason))) return "high"
-  if ((evidence.attempts ?? 1) > 1 || (evidence.distinctAuthors ?? 1) > 1) return "high"
-  return reasons.every((reason) => reason === "partial_profile") ? "low" : "medium"
 }
 
 /** Counts UTF-16 units like Telegram does, so emoji cannot push a card past the message size limit. */
@@ -225,12 +205,27 @@ function formatMessage(message: NonNullable<CampaignReviewEvidence["message"]>):
   return lines
 }
 
-function formatStatus({ message, mutedUntil }: CampaignReviewEvidence): FormattedString[] {
+function formatStatus(
+  { message, mutedUntil, alreadyMuted, attempts }: CampaignReviewEvidence,
+  suspicion: CampaignSuspicion
+): FormattedString[] {
+  if (!message && suspicion === "low" && alreadyMuted)
+    return [
+      fmt`🔒 ${bold("Now:")} it was already muted${mutedUntil ? ` until ${fmtDate(mutedUntil)}` : ""}, and that mute stays. Any message it sends afterwards is checked until you decide. You are judging the profile alone.`,
+    ]
+  if (!message && suspicion === "low")
+    return [
+      fmt`👀 ${bold("Now:")} it can write text only, and every message is checked. This lasts until you decide or it sends something suspicious: then a temporary mute takes over and a new card replaces this one. It has not written anything yet, so you are judging the profile alone.`,
+    ]
+  if (!message && attempts)
+    return [
+      fmt`🔒 ${bold("Now:")} it can read but not write until you decide. It joined again after sending something suspicious, shown on the card that this one replaces.`,
+    ]
   if (!message)
     return [
       fmt`🔒 ${bold("Now:")} it can read but not write until you decide. It has not written anything yet, so you are judging the profile alone.`,
     ]
-  const mute = `the account is muted${mutedUntil ? ` until ${fmtDate(mutedUntil)}` : ""}`
+  const mute = `the account is muted${mutedUntil ? ` until ${fmtDate(mutedUntil)}` : " until you decide"}`
   if (!message.undeletedUrl) return [fmt`🔒 ${bold("Now:")} the message is deleted and ${mute}.`]
   return [
     fmt`🔒 ${bold("Now:")} ${mute}.`,
@@ -246,7 +241,7 @@ function joinLines(lines: readonly (FormattedString | string)[]): FormattedStrin
 export function describeCampaignReview(
   review: CampaignSpamReviewDraft,
   evidence: CampaignReviewEvidence
-): { suspicion: Suspicion; reasons: string[]; topics: string[] } {
+): { suspicion: CampaignSuspicion; reasons: string[]; topics: string[] } {
   const { message, distinctAuthors, distinctChats } = evidence
   const reasons = new Set(review.reasons.map((reason) => describeReason(reason, review, evidence)))
   if (!message && profileTopics(review.target).length > 0) reasons.add(profileDescription(review.target))
@@ -255,7 +250,9 @@ export function describeCampaignReview(
       `The same text came from ${count(distinctAuthors, "account")} in ${count(distinctChats ?? 1, "group")} in the last few hours`
     )
   return {
-    suspicion: suspicionOf(review.reasons, evidence),
+    suspicion:
+      evidence.suspicion ??
+      (message ? messageSuspicion(review.reasons, distinctAuthors) : joinSuspicion(review.reasons)),
     reasons: [...reasons],
     topics: (message?.topics ?? []).slice(0, MAX_LISTED_ITEMS).map((topic) => TOPIC_DESCRIPTIONS[topic]),
   }
@@ -295,9 +292,9 @@ export function campaignSpamReviewCard(
       ])
   }
   sections.push([fmt`🚩 ${bold("Why it was flagged:")}`, ...reasons.map((reason) => `• ${reason}`)])
-  sections.push(formatStatus(evidence), [
+  sections.push(formatStatus(evidence, suspicion), [
     fmt`${bold("Confirm BanAll")}: bans the account from every group and teaches the filter to recognize it.`,
-    fmt`${bold("Release")}: lets the account write again. Its next messages are still checked${message && !message.undeletedUrl ? "; the deleted one is not restored" : ""}.`,
+    fmt`${bold("Release")}: lifts the restrictions. Its next messages are still checked${message && !message.undeletedUrl ? "; the deleted one is not restored" : ""}.`,
   ])
 
   return joinLines(sections.flatMap((lines, index) => (index === 0 ? lines : ["", ...lines])))
