@@ -95,17 +95,17 @@ The card shows a suspicion level, defined in `src/middlewares/campaign-spam/susp
 
 A repeated offence in the same chat sends a new card, with the attempt count, that replaces the previous one. Messages
 sent before the last mute was in force belong to the same attempt: they are deleted and forwarded to the action-required
-topic without a card, unless they raise the level or the previous card could not be delivered. The level of an undecided
-review can rise but never drops. If the new card cannot be delivered, the previous one stays valid and the review still
-keeps the new level and attempt count. Joins above Low stay read-only until a moderator decides. If a Low account sends
-a suspicious message, it rises to the level of that message: the mute replaces the text-only restriction, which does not
-come back when the mute ends or when the account leaves and joins again. Joining again, even under another name, never
-loosens the hold of an undecided review.
+topic without a card, unless they raise the level, cannot be deleted or forwarded, or follow a card that could not be
+delivered. The level of an undecided review can rise but never drops. If the new card cannot be delivered, the previous
+one stays valid and the review still keeps the new level and attempt count. Joins above Low stay read-only until a
+moderator decides. If a Low account sends a suspicious message, it rises to the level of that message: the mute replaces
+the text-only restriction, which does not come back when the mute ends or when the account leaves and joins again.
+Joining again, even under another name, never loosens the hold of an undecided review.
 
 The guard runs one operation per account at a time, across all chats, and the next one waits for it for a few seconds. A
-message already found suspicious is deleted in any case. If a moderator releases the account while a message waits, the
-message is deleted, with a copy in the topic, and the account is not muted again. `Confirm BanAll` and `Release` do not
-wait: they ask to try again.
+message already found suspicious is deleted even if its operation fails. One written before a moderator released the
+account is only deleted, with a copy in the topic: it does not mute the account again. `Confirm BanAll` and `Release` do
+not wait: they ask to try again.
 
 Telegram keeps one restriction per member, so the guard replaces the one in force, whoever set it, only with a stricter
 or longer one. A mute already in force stays when it ends later than the mute of the level, and instead of the text-only

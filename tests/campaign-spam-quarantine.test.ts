@@ -36,6 +36,7 @@ const { calls, moderationItems, mutations, storedMessage, tgLogger } = vi.hoiste
       openReview: vi.fn(async (): Promise<CampaignOpenReview | null> => null),
       markCurrentReview: track("markCurrentReview", undefined),
       updateOpenReview: vi.fn(async (_chatId: number, _review: CampaignOpenReview) => {}),
+      releasedAt: vi.fn(async () => null),
       recordConfirmed: vi.fn(async () => {}),
       recordDeniedActor: vi.fn(async () => {}),
     },
@@ -62,7 +63,6 @@ vi.mock("@/middlewares/campaign-spam/service", () => ({
   campaignSpamReputation: {
     inspectAndRecord: vi.fn(),
     pendingState: vi.fn(),
-    openReview: vi.fn(async () => null),
     recordInstantReply: vi.fn(),
     clearPending: vi.fn(async () => {}),
     claimBanAllOperation: vi.fn(async () => ({ status: "completed" })),

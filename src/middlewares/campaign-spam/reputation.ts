@@ -115,7 +115,7 @@ local signatures = redis.call("smembers", KEYS[5])
 local profiles = redis.call("smembers", KEYS[6])
 redis.call("del", KEYS[1])
 redis.call("del", KEYS[2])
-redis.call("set", KEYS[3], "1", "EX", retention)
+redis.call("set", KEYS[3], ARGV[6], "EX", retention)
 redis.call("del", KEYS[4])
 redis.call("del", KEYS[7])
 for _, storedProfile in ipairs(profiles) do
@@ -232,8 +232,8 @@ export type CampaignActorMutations = {
   /** Makes a review the only decidable one, together with the attempts it groups when it has any. */
   markCurrentReview(chatId: number, reviewId: string, openReview?: CampaignOpenReview): Promise<void>
   openReview(chatId: number): Promise<CampaignOpenReview | null>
-  /** Whether the last decision about the account was to release it. */
-  isReleased(): Promise<boolean>
+  /** When a moderator released the account, unless it was confirmed since. Releases of older versions give 1. */
+  releasedAt(): Promise<number | null>
   recordConfirmed(signals: CampaignConfirmationSignals): Promise<void>
   recordDeniedActor(): Promise<void>
 }
@@ -644,11 +644,12 @@ export class CampaignReputation {
         },
         openReview: async (chatId) => {
           await assertOwned()
-          return this.openReview(chatId, actor.id)
+          return this.openReviewUnlocked(chatId, actor.id)
         },
-        isReleased: async () => {
+        releasedAt: async () => {
           await assertOwned()
-          return (await this.client.exists(this.userKey("user-allow", actor.id))) > 0
+          const releasedAt = await this.client.get(this.userKey("user-allow", actor.id))
+          return releasedAt === null ? null : Number(releasedAt)
         },
         updateOpenReview: async (chatId, openReview) => {
           await assertOwned()
@@ -765,6 +766,7 @@ export class CampaignReputation {
         String(this.config.evidenceRetentionSeconds),
         String(cutoff),
         CAMPAIGN_REPUTATION_KEY_PREFIX,
+        String(this.now()),
       ],
     })
   }
@@ -869,8 +871,7 @@ export class CampaignReputation {
     })
   }
 
-  /** Reads the undecided review of an account in a chat. Outside an actor operation it may change at any time. */
-  async openReview(chatId: number, actorId: number): Promise<CampaignOpenReview | null> {
+  private async openReviewUnlocked(chatId: number, actorId: number): Promise<CampaignOpenReview | null> {
     const stored = await this.client.get(this.openReviewKey(chatId, actorId))
     if (stored === null) return null
     const [suspicion, mutedAt, isCardMissing] = stored.split(":").slice(3)

@@ -70,7 +70,7 @@ vi.mock("@/middlewares/campaign-spam/service", async () => {
     {},
     { get: (_, name) => Reflect.get(mocks.redis.current as object, name).bind(mocks.redis.current) }
   )
-  return { campaignSpamReputation: new CampaignReputation(client as never, campaignSpamConfig) }
+  return { campaignSpamReputation: new CampaignReputation(client as never, campaignSpamConfig, () => Date.now()) }
 })
 
 import { serviceBackend } from "@/backend"
@@ -103,6 +103,8 @@ const leaseKey = `${CAMPAIGN_REPUTATION_KEY_PREFIX}:actor-operation:${campaignIn
 let redis: MemoryRedis
 let statuses: Map<string, Status>
 let calls: Call[]
+/** Messages that Telegram refuses to delete. */
+let undeletable: Set<number>
 let nextId = 0
 
 /** A Telegram that keeps the last restriction of each member, and takes some time to answer. */
@@ -117,6 +119,8 @@ function createBot() {
     const ok = (result: unknown) => ({ ok: true, result }) as never
     if (method === "getChatMember") return ok({ user, status: "member", ...statuses.get(member) })
     if (method === "getChat") return ok({})
+    if (method === "deleteMessages" && call.message_ids.some((id) => undeletable.has(id)))
+      return { ok: false, error_code: 400, description: "Bad Request: message can't be deleted" } as never
     if (method === "banChatMember") statuses.set(member, { status: "kicked", until_date: 0 })
     if (method === "restrictChatMember") {
       const { permissions, until_date } = call
@@ -187,6 +191,7 @@ const mutes = () => {
 const cards = () => mocks.tgLogger.actionRequired.mock.calls.map(([card]) => card.text)
 const status = (chatId = A) => statuses.get(`${chatId}:${user.id}`)?.status ?? "member"
 const actor = campaignActorFromUser(user)
+const openReview = () => reputation.runActorOperation(actor, (mutations) => mutations.openReview(A))
 let startedAt: number
 
 /** Holds the account as a moderator's decision does, for some time. */
@@ -204,6 +209,7 @@ beforeEach(() => {
   mocks.redis.current = redis
   statuses = new Map()
   calls = []
+  undeletable = new Set()
   startedAt = now()
   const inspect = reputation.inspectAndRecord.bind(reputation)
   vi.spyOn(reputation, "inspectAndRecord").mockImplementation(async (signals, actorId, chatId) => ({
@@ -231,7 +237,7 @@ describe.each(["in line", "overlapping"] as const)("messages of an account sent 
     expect(mocks.tgLogger.discardEvidence).not.toHaveBeenCalled()
     expect(mutes()).toEqual([[A, 15 * MINUTE]])
     expect(cards()).toHaveLength(1)
-    expect(await reputation.openReview(A, user.id)).toMatchObject({ attempts: 1, suspicion: "medium" })
+    expect(await openReview()).toMatchObject({ attempts: 1, suspicion: "medium" })
   })
 
   it("are handled in every chat, with a review for each", async () => {
@@ -310,7 +316,7 @@ describe("a message sent together with a quarantined one", () => {
     expect(cards()).toHaveLength(2)
     expect(cards()[1]).not.toContain("Attempt")
     for (const [, seconds] of mutes()) expect(seconds).toBe(15 * MINUTE)
-    expect(await reputation.openReview(A, user.id)).toMatchObject({ cardMessageId: 71, attempts: 1 })
+    expect(await openReview()).toMatchObject({ cardMessageId: 71, attempts: 1 })
   })
 
   it("is not confused with one sent after the mute ended", async () => {
@@ -342,6 +348,50 @@ describe("a message sent together with a quarantined one", () => {
     const edited_message = { message_id: id, date: startedAt, edit_date: now(), chat, from: user, text: SPAM }
     await settle([{ done: bot.handleUpdate({ update_id: ++nextId, edited_message } as Update) }])
     expect(cards().at(-1)).toContain("Attempt 2")
+  })
+})
+
+describe("a message that gets no card of its own", () => {
+  it("gets one with its link when it cannot be deleted", async () => {
+    const { send } = start()
+    const first = send(SPAM)
+    const second = send(SPAM)
+    undeletable.add(second.id)
+    await settle([first, second])
+
+    expect(cards()).toHaveLength(2)
+    expect(cards()[1]).toContain("could not delete the message")
+    expect(cards()[1]).not.toContain("Attempt")
+    expect(copied()).toEqual([first.id, second.id])
+    expect(mocks.tgLogger.discardEvidence).not.toHaveBeenCalled()
+  })
+
+  it("gets one with its text when it cannot be copied", async () => {
+    const { send } = start()
+    mocks.tgLogger.preserveEvidence.mockResolvedValueOnce(501).mockResolvedValueOnce(null)
+    const sent = [send(SPAM), send(SPAM)]
+    await settle(sent)
+
+    expect(deleted()).toEqual(ids(sent))
+    expect(cards()).toHaveLength(2)
+    expect(cards()[1]).toContain(SPAM)
+    expect(cards()[1]).not.toContain("Attempt")
+  })
+})
+
+describe("a failure of Redis", () => {
+  it.each([{ text: SPAM }, { text: CONFIRMED }])("does not keep a suspicious message in the chat: $text", async ({
+    text,
+  }) => {
+    void decide(1000)
+    const message = start().send(text)
+    await vi.advanceTimersByTimeAsync(500)
+    vi.spyOn(redis, "set").mockRejectedValue(new Error("Redis unavailable"))
+    await settle([message])
+
+    expect(deleted()).toEqual([message.id])
+    expect(copied()).toEqual([message.id])
+    expect(status()).toBe("member")
   })
 })
 
@@ -447,6 +497,37 @@ describe("a message waiting for a moderator's decision", () => {
     expect(status()).toBe("member")
     expect(cards()).toEqual([])
     expect(mocks.tgLogger.banAll).not.toHaveBeenCalled()
+  })
+
+  it("is only deleted, like all those written before the release", async () => {
+    const { send } = start()
+    const sent = [send(SPAM), send(SPAM), send(SPAM), send(SPAM), send(SPAM, B)]
+    const release = () =>
+      reputation
+        .releaseConfirmedIfCurrent(actor, 0, undefined, async () =>
+          (await Moderation.unmute(user, chat, moderator)).isOk()
+        )
+        .catch(() => "busy")
+    while (cards().length === 0) await vi.advanceTimersByTimeAsync(1)
+    // The moderator presses again until the account is not busy.
+    let outcome = "busy"
+    while (outcome === "busy") [outcome] = await Promise.all([release(), vi.advanceTimersByTimeAsync(20)])
+    expect(outcome).toBe("released")
+    expect(deleted().length).toBeLessThan(sent.length)
+    await settle(sent)
+
+    expect(deleted()).toEqual(ids(sent))
+    expect(copied()).toEqual(ids(sent))
+    expect([A, B].map(status)).toEqual(["member", "member"])
+    expect(cards()).toHaveLength(1)
+  })
+
+  it("does not protect what the account writes after the release", async () => {
+    await reputation.clearConfirmed(actor)
+    await vi.advanceTimersByTimeAsync(2000)
+    await settle([start().send(SPAM)])
+    expect(status()).toBe("restricted")
+    expect(cards()).toHaveLength(1)
   })
 
   it("is deleted when the account is banned, and the ban stays", async () => {

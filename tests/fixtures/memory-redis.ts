@@ -225,7 +225,7 @@ export class MemoryRedis implements CampaignRedis {
 
     if (script.includes("campaign-clear-confirmed")) {
       const [user, confirmedAt, allowed, completed, actorSignatures, actorProfiles, idempotency] = options.keys
-      const [actorHash, currentProfile, retention, cutoff, prefix] = options.arguments
+      const [actorHash, currentProfile, retention, cutoff, prefix, releasedAt] = options.arguments
       if (
         !user ||
         !confirmedAt ||
@@ -238,7 +238,8 @@ export class MemoryRedis implements CampaignRedis {
         currentProfile === undefined ||
         !retention ||
         !cutoff ||
-        !prefix
+        !prefix ||
+        !releasedAt
       )
         return 0
       const signatures = await this.sMembers(actorSignatures)
@@ -246,7 +247,7 @@ export class MemoryRedis implements CampaignRedis {
       if (currentProfile) profiles.add(currentProfile)
       await this.del(user)
       await this.del(confirmedAt)
-      await this.set(allowed, "1", { EX: Number(retention) })
+      await this.set(allowed, releasedAt, { EX: Number(retention) })
       await this.del(completed)
       await this.del(idempotency)
       for (const profile of profiles) await this.zRem(`${prefix}:profile-users:${profile}`, actorHash)
