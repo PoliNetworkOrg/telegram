@@ -114,7 +114,8 @@ export async function muteAutomatically(
   { isOwnHold }: AutomaticMuteOptions = {}
 ): Promise<AutomaticMute> {
   return changeMember(chatId, userId, async () => {
-    const current = await restrictionInForce(api, chatId, userId)
+    // Not `restrictionInForce`: whatever the error, a mute must not replace a restriction that nobody could read.
+    const current = restrictionOf(await api.getChatMember(chatId, userId))
     if (current === "banned") return { kept: { chatId, kind: "ban", until: null } }
 
     let end = until ?? Number.POSITIVE_INFINITY
