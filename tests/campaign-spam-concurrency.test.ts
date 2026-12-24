@@ -1,6 +1,6 @@
 import { sequentialize } from "@grammyjs/runner"
 import { Bot } from "grammy"
-import type { ChatPermissions, Contact, Update, User } from "grammy/types"
+import type { ChatPermissions, Contact, MessageEntity, Update, User } from "grammy/types"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { NewItem } from "@/modules/moderation-items"
 import type { Context } from "@/utils/types"
@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
     logUnforwardedEvidence: vi.fn(
       async (_message: { message_id: number }, _reason: string, _text: string | null) => {}
     ),
+    logUndeletedMessage: vi.fn(async (_message: { message_id: number }, _reason: string) => {}),
     discardEvidence: vi.fn(async (_id: number) => {}),
     actionRequired: vi.fn(async (_card: { text: string }): Promise<number | null> => 71),
     supersedeActionRequired: vi.fn(async (_old: number, _new: number) => {}),
@@ -153,8 +154,8 @@ function start(updates: "in line" | "overlapping" = "in line") {
   }
   const chat = (id: number) => ({ id, type: "supergroup", title: "Group" })
   return {
-    send: (text: string, chatId = A, from = user) =>
-      receive({ message: { message_id: nextId + 1, date: now(), chat: chat(chatId), from, text } }),
+    send: (text: string, chatId = A, from = user, entities: MessageEntity[] = []) =>
+      receive({ message: { message_id: nextId + 1, date: now(), chat: chat(chatId), from, text, entities } }),
     sendContact: (contact: Contact) =>
       receive({ message: { message_id: nextId + 1, date: now(), chat: chat(A), from: user, contact } }),
     /** Someone else adds the account, so this update does not wait for those the account sends. */
@@ -214,6 +215,10 @@ beforeEach(() => {
   mocks.redis.current = redis
   statuses = new Map()
   calls = []
+  // Telegram cannot forward a message that is already deleted.
+  mocks.tgLogger.preserveEvidence.mockImplementation(async ({ message_id }) =>
+    deleted().includes(message_id) && !undeletable.has(message_id) ? null : message_id + 500
+  )
   undeletable = new Set()
   startedAt = now()
   const inspect = reputation.inspectAndRecord.bind(reputation)
@@ -353,8 +358,11 @@ describe("a message sent together with a quarantined one", () => {
     await settle([join(A)])
 
     expect(cards()).toHaveLength(2)
-    expect(await reputation.pendingState(A, user.id)).toBe("supervised")
-    expect(await openReview()).toMatchObject({ cardMessageId: 71, attempts: 1 })
+    expect(cards()[1]).toContain("Medium suspicion")
+    expect(cards()[1]).toContain("the card about that message could not be delivered")
+    expect(await reputation.pendingState(A, user.id)).toBe("review")
+    expect(statuses.get(`${A}:${user.id}`)).toMatchObject({ status: "restricted", can_send_messages: false })
+    expect(await openReview()).toMatchObject({ cardMessageId: 71, attempts: 1, suspicion: "medium" })
     expect(mocks.tgLogger.supersedeActionRequired).not.toHaveBeenCalled()
   })
 
@@ -431,6 +439,91 @@ describe("a failure of Redis", () => {
     expect(deleted()).toEqual([message.id])
     expect(copied()).toEqual([message.id])
     expect(status()).toBe("member")
+  })
+})
+
+describe("an operation that fails halfway", () => {
+  /** Makes the next write of the open review fail, after everything the moderators see is done. */
+  const failReview = () => {
+    const evaluate = redis.eval.bind(redis)
+    vi.spyOn(redis, "eval").mockImplementation(async (script, options) => {
+      if (script.includes("campaign-mark-current-review") || script.includes("campaign-record-"))
+        throw new Error("Redis unavailable")
+      return evaluate(script, options)
+    })
+  }
+
+  it.each([
+    { text: SPAM, copies: 1, status: "restricted" },
+    { text: CONFIRMED, copies: 0, status: "kicked" },
+  ])("does not handle again a message already deleted: $text", async ({ text, copies, status: expected }) => {
+    failReview()
+    const message = start().send(text)
+    await settle([message])
+
+    expect(deleted()).toEqual([message.id])
+    expect(copied()).toHaveLength(copies)
+    expect(status()).toBe(expected)
+    expect(mocks.tgLogger.logUnforwardedEvidence).not.toHaveBeenCalled()
+  })
+
+  it("does not handle again a message when only the lease cannot be released", async () => {
+    const evaluate = redis.eval.bind(redis)
+    vi.spyOn(redis, "eval").mockImplementation(async (script, options) => {
+      if (script.includes('"del", KEYS[1]') && !script.includes("campaign-")) throw new Error("Redis unavailable")
+      return evaluate(script, options)
+    })
+    const message = start().send(SPAM)
+    undeletable.add(message.id)
+    await settle([message])
+
+    expect(logger.error).toHaveBeenCalled()
+    expect(cards()).toHaveLength(1)
+    expect(copied()).toEqual([message.id])
+    expect(mocks.tgLogger.logUndeletedMessage).not.toHaveBeenCalled()
+  })
+
+  it("reuses the copy made before the failure", async () => {
+    const { send } = start()
+    mocks.tgLogger.preserveEvidence.mockImplementationOnce(async ({ message_id }) => {
+      await redis.set(leaseKey, "another process")
+      return message_id + 500
+    })
+    const message = send(SPAM)
+    await settle([message])
+
+    expect(copied()).toEqual([message.id])
+    expect(deleted()).toEqual([message.id])
+    expect(status()).toBe("member")
+    expect(mocks.tgLogger.logUnforwardedEvidence).not.toHaveBeenCalled()
+  })
+
+  it("asks for a deletion by hand when the bot cannot delete the message", async () => {
+    await redis.set(leaseKey, "another process")
+    const message = start().send(SPAM)
+    undeletable.add(message.id)
+    await settle([message])
+
+    expect(copied()).toEqual([message.id])
+    expect(mocks.tgLogger.logUndeletedMessage).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message_id: message.id }),
+      expect.stringContaining("Campaign spam")
+    )
+  })
+})
+
+describe("a message that cannot be forwarded", () => {
+  it("leaves its hidden links in the topic when it gets no card", async () => {
+    mocks.tgLogger.preserveEvidence.mockResolvedValueOnce(null)
+    vi.spyOn(redis, "set").mockRejectedValue(new Error("Redis unavailable"))
+    const entities = [{ type: "text_link" as const, offset: 0, length: SPAM.length, url: "https://spam.example/" }]
+    await settle([start().send(SPAM, A, user, entities)])
+
+    expect(mocks.tgLogger.logUnforwardedEvidence).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.anything(),
+      `${SPAM}\nhttps://spam.example/`
+    )
   })
 })
 
@@ -666,5 +759,20 @@ describe("a direct join waiting for a moderator's decision", () => {
     expect(status()).toBe("restricted")
     expect(await reputation.pendingState(A, user.id)).toBe("review")
     expect(cards()).toHaveLength(1)
+  })
+})
+
+describe("a join request waiting for a moderator's decision", () => {
+  it("is declined when the account was confirmed in the meantime", async () => {
+    const confirmation = reputation.runActorOperation(actor, async (mutations) => {
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      await mutations.recordDeniedActor()
+    })
+    await settle([start().requestToJoin(A)])
+    await confirmation
+
+    const answers = calls.map(({ method }) => method).filter((method) => method.endsWith("JoinRequest"))
+    expect(answers).toEqual(["declineChatJoinRequest"])
+    expect(await reputation.pendingState(A, user.id)).toBeNull()
   })
 })

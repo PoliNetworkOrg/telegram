@@ -6,7 +6,7 @@ import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
 import { redis } from "@/redis"
 import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate, networkErrorCode } from "@/utils/bot-resilience"
-import { groupMessagesByChat, stripChatId } from "@/utils/chat"
+import { groupMessagesByChat, messageUrl, stripChatId } from "@/utils/chat"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
 import { redactBotToken } from "@/utils/redact"
 import type { ModuleShared } from "@/utils/types"
@@ -203,6 +203,15 @@ export class TgLogger extends Module<ModuleShared> {
       `Message could not be forwarded\n${reason}\nChat ${message.chat.id}, message ${message.message_id}` +
         `${message.from ? `, sender ${message.from.id}` : ""}\n\n${excerpt || "(No message text)"}`,
       { parse_mode: undefined }
+    )
+  }
+
+  /** Asks for a deletion by hand of a message that the bot could not delete and that gets no moderation item. */
+  public async logUndeletedMessage(message: Message, reason: string): Promise<void> {
+    await this.log(
+      this.topics.actionRequired,
+      `Message could not be deleted: if it is still there, delete it by hand\n${reason}\n${messageUrl(message)}`,
+      { parse_mode: undefined, disable_notification: false }
     )
   }
 

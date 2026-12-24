@@ -7,7 +7,7 @@ import { logger } from "@/logger"
 import { modules } from "@/modules"
 import { automaticModerator, Moderation } from "@/modules/moderation"
 import { measureForkDuration, type TelemetryContextFlavor, TrackedMiddleware } from "@/modules/telemetry"
-import { stripChatId } from "@/utils/chat"
+import { messageUrl } from "@/utils/chat"
 import { duration } from "@/utils/duration"
 import { getText } from "@/utils/messages"
 import { throttle } from "@/utils/throttle"
@@ -104,18 +104,13 @@ const HOLD_STRICTNESS: Record<CampaignPendingState, number> = {
   review: 2,
 }
 
-/**
- * Whether the account already rose above Low by sending something suspicious: a text-only hold would loosen its mute.
- * Without any card the join still needs its own, or nobody could decide on the account.
- */
+/** Whether the account already rose above Low by sending something suspicious: a text-only hold would loosen its mute. */
 async function hasOutgrownLow(
   mutations: CampaignActorMutations,
   chatId: number,
   state: CampaignPendingState
 ): Promise<boolean> {
-  if (state !== "supervised") return false
-  const review = await mutations.openReview(chatId)
-  return hasMessageAttempts(review) && review.cardMessageId !== null
+  return state === "supervised" && hasMessageAttempts(await mutations.openReview(chatId))
 }
 
 type MessageContext<C extends Context> = Filter<
@@ -139,6 +134,18 @@ function reportOperationError(error: unknown, operation: string, actorId: number
     logger.error({ actorId, chatId, operation }, "[CampaignSpam] Account still busy; operation skipped")
   else reportDependencyError(error, operation)
 }
+
+/** How far an operation got with a suspicious message, for what is left to do when it fails. */
+type MessageHandling = {
+  /** The copy already in the action-required topic. */
+  evidenceId: number | null
+  /** Whether the message is deleted, or stays for a reason that the operation already dealt with. */
+  isDone: boolean
+}
+
+/** Destinations not visible in the text: hidden links and buttons. */
+const hiddenLinks = ({ text, linkUrls = [], buttonUrls = [] }: ReturnType<typeof campaignMessageInput>) =>
+  [...linkUrls, ...buttonUrls].filter((url) => !text.includes(url))
 
 /** When the author wrote a message as it is now. Telegram rounds it down to the second. */
 const writtenAt = (message: Message) => (message.edit_date ?? message.date) * 1000
@@ -365,6 +372,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     if (stored !== null && HOLD_STRICTNESS[stored] > HOLD_STRICTNESS[state])
       return { ...admission, earlierHold: stored }
     if (await hasOutgrownLow(mutations, chatId, state)) {
+      // Without any card nobody could decide on the account: the join sends one, at the level of the message.
+      if ((await mutations.openReview(chatId))?.cardMessageId === null) return { ...admission, state: "review" }
       await this.reputation.markPending(chatId, actorId, state)
       return { ...admission, earlierHold: state }
     }
@@ -382,12 +391,20 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
   ): Promise<boolean> {
     const joinedAt = Date.now()
     const previous = await mutations.openReview(review.chat.id)
+    const suspicion = joinSuspicion(review.reasons)
+    const isMessageStricter = previous?.suspicion === "high" || suspicion === "low"
     const cardMessageId = await this.queueReview(ctx, review, {
       joinedAt,
       matchingProfiles,
-      suspicion: previous?.suspicion === "high" ? "high" : joinSuspicion(review.reasons),
+      suspicion: isMessageStricter ? (previous?.suspicion ?? suspicion) : suspicion,
       ...keptMute(hold),
-      ...(hasMessageAttempts(previous) ? { attempts: previous.attempts, firstAttemptAt: previous.firstAttemptAt } : {}),
+      ...(hasMessageAttempts(previous)
+        ? {
+            attempts: previous.attempts,
+            firstAttemptAt: previous.firstAttemptAt,
+            isEarlierCardMissing: previous.cardMessageId === null,
+          }
+        : {}),
     })
     if (cardMessageId === null) return false
     // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
@@ -510,7 +527,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
     const reason = `Campaign spam: ${reasons.join(", ")}`
 
-    await this.enforce(ctx, "campaign quarantine", reason, async (mutations) => {
+    await this.enforce(ctx, "campaign quarantine", reason, async (mutations, handling) => {
       // Another chat may have confirmed the account while this message waited for its lease.
       if (await mutations.isDenied()) return this.deleteKeepingCopy(ctx, reason)
       const previous = await mutations.openReview(ctx.chatId)
@@ -531,6 +548,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
       // A deleted message can no longer be forwarded.
       const evidenceId = await tgLogger.preserveEvidence(ctx.msg)
+      handling.evidenceId = evidenceId
       const isOnCard = isSameAttempt && suspicion === previous.suspicion && !previous.isCardMissing
       // Without its copy, or if it cannot be deleted, moderators need a card with its text and its link.
       if (isOnCard && evidenceId !== null && (await this.deleteMessage(ctx, reason))) return
@@ -556,6 +574,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         return
       }
 
+      handling.isDone = result.value.messagesDeleted
+
       // What was in force can make the mute last longer than its level, or stay instead of it.
       const [kept] = result.value.kept
       const mutedAt = Date.now()
@@ -570,14 +590,10 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         {
           message: {
             text: input.text,
-            hiddenLinks: [...(input.linkUrls ?? []), ...(input.buttonUrls ?? [])].filter(
-              (url) => !input.text.includes(url)
-            ),
+            hiddenLinks: hiddenLinks(input),
             topics: signals.topics,
             sentAt: ctx.msg.date * 1000,
-            undeletedUrl: result.value.messagesDeleted
-              ? undefined
-              : `https://t.me/c/${stripChatId(ctx.chatId)}/${ctx.msg.message_id}`,
+            undeletedUrl: result.value.messagesDeleted ? undefined : messageUrl(ctx.msg),
             edit,
           },
           suspicion,
@@ -593,7 +609,10 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       if (cardMessageId === null) {
         // An earlier card, if any, stays the current one, so moderators can still decide on this account.
         // Without a card the copy is the only trace of a deleted message.
-        if (evidenceId !== null && !result.value.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
+        if (evidenceId !== null && !result.value.messagesDeleted) {
+          handling.evidenceId = null
+          await tgLogger.discardEvidence(evidenceId)
+        }
         // The mute is in force even without its card: a milder message must not replace it with a shorter one.
         const attempt = { attempts, firstAttemptAt, suspicion, mutedAt }
         if (previous) await mutations.updateOpenReview(ctx.chatId, { ...previous, ...attempt, isCardMissing: true })
@@ -620,8 +639,9 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     ctx: MessageContext<C>,
     operation: string,
     reason: string,
-    action: (mutations: CampaignActorMutations) => Promise<void>
+    action: (mutations: CampaignActorMutations, handling: MessageHandling) => Promise<void>
   ): Promise<void> {
+    const handling: MessageHandling = { evidenceId: null, isDone: false }
     try {
       await this.reputation.runActorOperation(
         campaignActorFromUser(ctx.from),
@@ -629,28 +649,36 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
           const releasedAt = await mutations.releasedAt()
           // Telegram's times have no finer order than the second: in the second of the release, the account gets the
           // benefit of the doubt. The message is deleted anyway, and the next one is enforced.
-          if (releasedAt === null || writtenAt(ctx.msg) > releasedAt) return action(mutations)
-          logger.info(
-            { actorId: ctx.from.id, chatId: ctx.chatId, operation },
-            "[CampaignSpam] Author was released after writing; only deleting the message"
-          )
-          await this.deleteKeepingCopy(ctx, reason)
+          if (releasedAt === null || writtenAt(ctx.msg) > releasedAt) await action(mutations, handling)
+          else {
+            logger.info(
+              { actorId: ctx.from.id, chatId: ctx.chatId, operation },
+              "[CampaignSpam] Author was released after writing; only deleting the message"
+            )
+            await this.deleteKeepingCopy(ctx, reason)
+          }
+          handling.isDone = true
         },
         { wait: true }
       )
     } catch (error) {
       reportOperationError(error, operation, ctx.from.id, ctx.chatId)
-      // If the operation failed after deleting the message, nothing is left to copy or delete.
-      await this.deleteKeepingCopy(ctx, reason)
+      if (!handling.isDone) await this.deleteKeepingCopy(ctx, reason, handling.evidenceId)
     }
   }
 
   /** Preserves evidence in the action-required topic before deleting a message that gets no card of its own. */
-  private async deleteKeepingCopy(ctx: MessageContext<C>, reason: string): Promise<void> {
+  private async deleteKeepingCopy(
+    ctx: MessageContext<C>,
+    reason: string,
+    evidenceId: number | null = null
+  ): Promise<void> {
     const tgLogger = modules.get("tgLogger")
-    if ((await tgLogger.preserveEvidence(ctx.msg)) === null)
-      await tgLogger.logUnforwardedEvidence(ctx.msg, reason, campaignMessageInput(ctx.msg).text)
-    await this.deleteMessage(ctx, reason)
+    if (evidenceId === null && (await tgLogger.preserveEvidence(ctx.msg)) === null) {
+      const input = campaignMessageInput(ctx.msg)
+      await tgLogger.logUnforwardedEvidence(ctx.msg, reason, [input.text, ...hiddenLinks(input)].join("\n").trim())
+    }
+    if (!(await this.deleteMessage(ctx, reason))) await tgLogger.logUndeletedMessage(ctx.msg, reason)
   }
 
   private async deleteMessage(ctx: MessageContext<C>, reason: string): Promise<boolean> {
@@ -689,7 +717,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
   /** Serializes the local ban, confirmed evidence, and one network BanAll job. */
   private async enforceBanAll(ctx: MessageContext<C>, signals: CampaignMessageSignals, reason: string) {
-    await this.enforce(ctx, "confirmed campaign enforcement", reason, async (mutations) => {
+    await this.enforce(ctx, "confirmed campaign enforcement", reason, async (mutations, handling) => {
       await mutations.assertOwned()
       const localBan = await Moderation.ban(ctx.from, ctx.chat, automaticModerator(ctx.me), null, [ctx.msg], reason)
       if (localBan.isErr()) {
@@ -699,6 +727,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         )
         return
       }
+      handling.isDone = localBan.value.messagesDeleted
       logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Local ban applied")
       // A banned account that says "hi" must not teach the network that "hi" is spam.
       if (isLearnableCampaignSignature(signals)) await mutations.recordConfirmed(signals)
@@ -901,12 +930,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       return
     }
 
-    if (shouldDecline) {
-      await ctx.api.declineChatJoinRequest(ctx.chat.id, user.id)
-      ctx.point.tag("campaign_spam_join_outcome", "declined")
-      logger.info({ actorId: user.id, chatId: ctx.chat.id }, "[CampaignSpam] Join request declined")
-      return
-    }
+    if (shouldDecline) return this.declineJoinRequest(ctx)
 
     const review = joinClassification.reviewReason
       ? createCampaignSpamReview({
@@ -918,11 +942,15 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       : undefined
     const pendingState = pendingStateFor(review)
     let approved = false
+    let isDenied = false
 
     try {
       await this.reputation.runActorOperation(
         campaignActorFromUser(user),
         async (mutations) => {
+          // The operation in progress may have confirmed the account.
+          isDenied = await mutations.isDenied()
+          if (isDenied) return
           const admission = await this.inspectAdmission(mutations, ctx.chat.id, user.id, pendingState)
           const { state } = admission
           if (admission.earlierHold) {
@@ -967,6 +995,10 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         { wait: true }
       )
     } catch (error) {
+      if (isDenied) {
+        reportOperationError(error, "join admission state", user.id, ctx.chat.id)
+        return this.declineJoinRequest(ctx)
+      }
       if (!approved) {
         try {
           await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
@@ -985,5 +1017,13 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       reportOperationError(error, "join admission state", user.id, ctx.chat.id)
       return
     }
+    if (isDenied) await this.declineJoinRequest(ctx)
+  }
+
+  private async declineJoinRequest(ctx: Filter<C, "chat_join_request">): Promise<void> {
+    const actorId = ctx.chatJoinRequest.from.id
+    await ctx.api.declineChatJoinRequest(ctx.chat.id, actorId)
+    ctx.point.tag("campaign_spam_join_outcome", "declined")
+    logger.info({ actorId, chatId: ctx.chat.id }, "[CampaignSpam] Join request declined")
   }
 }
