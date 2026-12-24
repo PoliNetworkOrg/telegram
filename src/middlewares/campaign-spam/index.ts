@@ -143,6 +143,9 @@ function reportOperationError(error: unknown, operation: string, actorId: number
   else reportDependencyError(error, operation)
 }
 
+/** When the author wrote a message as it is now. Telegram rounds it down to the second. */
+const writtenAt = (message: Message) => (message.edit_date ?? message.date) * 1000
+
 /** Converts a Telegram message into protected campaign classifier signals. */
 function messageSignals(message: Message): CampaignMessageSignals {
   return extractCampaignSignals(campaignMessageInput(message), campaignSpamConfig.fingerprintSecret)
@@ -528,29 +531,28 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
 
     await this.enforce(ctx, "campaign quarantine", reason, async (mutations) => {
       const previous = await mutations.openReview(ctx.chatId)
-      // Telegram rounds dates down to the second, which is harmless here: a muted account sends nothing.
-      const sentAt = (ctx.msg.edit_date ?? ctx.msg.date) * 1000
-      const isSameAttempt = previous?.mutedAt !== undefined && sentAt <= previous.mutedAt
+      // The rounding is harmless here: a muted account sends nothing.
+      const isSameAttempt = previous?.mutedAt !== undefined && writtenAt(ctx.msg) <= previous.mutedAt
       const attempts = (previous?.attempts ?? 0) + (isSameAttempt ? 0 : 1)
       const isRepeated = attempts > 1
       const firstAttemptAt = hasMessageAttempts(previous) ? previous.firstAttemptAt : Date.now()
       // A milder second message must not shorten the hold of an account already rated high.
       const suspicion =
         previous?.suspicion === "high" ? "high" : messageSuspicion(reasons, reputation.slowDistinctAuthors)
-      if (isSameAttempt && suspicion === previous.suspicion && !previous.isCardMissing) {
-        await this.deleteKeepingCopy(ctx, reason)
-        return
-      }
       // Reviews often outlast the first mute, so an account that comes back is held longer.
       const levelDuration = duration.zod.parse(
         campaignSpamConfig.quarantineDurations[suspicion][isRepeated ? "repeat" : "first"]
       )
 
       const state = await this.reputation.pendingState(ctx.chatId, ctx.from.id)
-      const muteDuration = await this.longestMute(ctx, levelDuration, state)
 
-      // The mute below deletes the message, and a deleted message can no longer be forwarded.
+      // A deleted message can no longer be forwarded.
       const evidenceId = await tgLogger.preserveEvidence(ctx.msg)
+      const isOnCard = isSameAttempt && suspicion === previous.suspicion && !previous.isCardMissing
+      // Without its copy, or if it cannot be deleted, moderators need a card with its text and its link.
+      if (isOnCard && evidenceId !== null && (await this.deleteMessage(ctx, reason))) return
+
+      const muteDuration = await this.longestMute(ctx, levelDuration, state)
       await mutations.assertOwned()
       const result = await Moderation.mute(
         ctx.from,
@@ -635,8 +637,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
   }
 
   /**
-   * Acts on the author of a message found suspicious, after any other operation on the same account. If the account
-   * stays busy, or a moderator releases it in the meantime, the message is only deleted.
+   * Acts on the author of a message found suspicious, after any other operation on the same account. The message is only
+   * deleted if a moderator released the account after it was written, or if the operation fails.
    */
   private async enforce(
     ctx: MessageContext<C>,
@@ -644,35 +646,40 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     reason: string,
     action: (mutations: CampaignActorMutations) => Promise<void>
   ): Promise<void> {
-    const ids = { actorId: ctx.from.id, chatId: ctx.chatId }
     try {
-      const reviewBefore = await this.reputation.openReview(ctx.chatId, ctx.from.id)
       await this.reputation.runActorOperation(
         campaignActorFromUser(ctx.from),
         async (mutations) => {
-          if (reviewBefore && !(await mutations.openReview(ctx.chatId)) && (await mutations.isReleased())) {
-            logger.info({ ...ids, operation }, "[CampaignSpam] Author was just released; only deleting the message")
-            await this.deleteKeepingCopy(ctx, reason)
-          } else await action(mutations)
+          const releasedAt = await mutations.releasedAt()
+          if (releasedAt === null || writtenAt(ctx.msg) > releasedAt) return action(mutations)
+          logger.info(
+            { actorId: ctx.from.id, chatId: ctx.chatId, operation },
+            "[CampaignSpam] Author was released after writing; only deleting the message"
+          )
+          await this.deleteKeepingCopy(ctx, reason)
         },
         { wait: true }
       )
     } catch (error) {
       reportOperationError(error, operation, ctx.from.id, ctx.chatId)
-      if (error instanceof CampaignActorOperationBusyError) await this.deleteKeepingCopy(ctx, reason)
+      // If the operation failed after deleting the message, nothing is left to copy or delete.
+      await this.deleteKeepingCopy(ctx, reason)
     }
   }
 
   /** Deletes a message that gets no card of its own. Its copy in the action-required topic is what moderators see. */
   private async deleteKeepingCopy(ctx: MessageContext<C>, reason: string): Promise<void> {
-    const tgLogger = modules.get("tgLogger")
-    const evidenceId = await tgLogger.preserveEvidence(ctx.msg)
-    const deletion = await Moderation.deleteMessages([ctx.msg], ctx.me, reason)
-    if (deletion.isErr() && evidenceId !== null) await tgLogger.discardEvidence(evidenceId)
+    await modules.get("tgLogger").preserveEvidence(ctx.msg)
+    await this.deleteMessage(ctx, reason)
+  }
+
+  private async deleteMessage(ctx: MessageContext<C>, reason: string): Promise<boolean> {
+    const deleted = (await Moderation.deleteMessages([ctx.msg], ctx.me, reason)).isOk()
     logger.info(
-      { actorId: ctx.from.id, chatId: ctx.chatId, deleted: deletion.isOk() },
-      "[CampaignSpam] Message handled without a card"
+      { actorId: ctx.from.id, chatId: ctx.chatId, deleted },
+      "[CampaignSpam] Tried to delete a message without a card"
     )
+    return deleted
   }
 
   /**
