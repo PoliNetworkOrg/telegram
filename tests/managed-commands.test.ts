@@ -350,6 +350,20 @@ describe("ManagedCommands: /help and menus tell exactly what can run", () => {
     expect(asAdmin.replies[0].ephemeralTo).toBe(env.users.nobody.id)
     expect(asAdmin.called("deleteMessage")).toHaveLength(1)
   })
+
+  it("points users to private chat only if they can use the private-only command", async () => {
+    const { bot: pendingBot, tg, groups, users, failingLookups } = setup()
+    const bot = await pendingBot
+    const chat = groups.plain
+    tg.setAdmin(chat, users.admin)
+    const allowed = await tg.send(bot, users.secretHolder, "/help secret", { chat })
+    expect(allowed.reply).toBe("Use this command in a private chat with me.")
+    expect(allowed.replies[0].ephemeralTo).toBe(users.secretHolder.id)
+    expect((await tg.send(bot, users.admin, "/help secret", { chat })).reply).toContain("Command not found")
+
+    failingLookups.add(users.secretHolder.id)
+    expect((await tg.send(bot, users.secretHolder, "/help secret", { chat })).reply).toContain("Command not found")
+  })
 })
 
 describe("ManagedCommands: commands menus", () => {

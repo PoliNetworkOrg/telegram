@@ -189,8 +189,8 @@ export interface CommandsMenuOptions<TAccess extends AccessControl = DefaultAcce
   /**
    * Remembers the menu last given to each user in each chat, so that it is sent to Telegram only when it changes.
    *
-   * A missing entry is taken to mean the user has the default menu: entries with `commands: null` may expire, the
-   * others must not, or the user would keep a menu that is never removed.
+   * A missing entry means the user has the default menu. Reads must reject when storage is unavailable. Entries with
+   * `commands: null` may expire, but the others must stay so their custom menus can be removed.
    * @default MemorySessionStorage
    */
   storage?: StorageAdapter<StoredCommandsMenu>
@@ -671,6 +671,10 @@ export class ManagedCommands<
       if (isPrivate) {
         const availability = await this.availabilityFromPrivate(cmd, ctx)
         return reply(isAvailable(availability) ? formatUsageFromPrivate(cmd, availability) : notFound)
+      }
+      if (cmd.scope === "private") {
+        const decision = await this.authorizeWith(cmd, ctx, async () => false).catch(() => null)
+        return reply(decision?.allowed ? "Use this command in a private chat with me." : notFound)
       }
       return reply((await this.isAvailableHere(cmd, ctx)) ? formatUsageInGroup(cmd) : notFound)
     }

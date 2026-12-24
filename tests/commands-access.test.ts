@@ -7,7 +7,9 @@ import { PERMISSION, type Permission } from "@/access"
 import { commands } from "@/commands"
 import { authorizeCommand } from "@/commands/access"
 import { commandTriggers } from "@/lib/managed-commands/command"
+import { logger } from "@/logger"
 import { telemetry } from "@/modules/telemetry/middleware"
+import { redis } from "@/redis"
 import type { Context } from "@/utils/types"
 import { type Exchange, FakeTelegram } from "./harness/telegram"
 
@@ -21,6 +23,7 @@ const idp = vi.hoisted(() => ({
   resolves: 0,
   offline: false,
 }))
+const redisState = vi.hoisted(() => ({ ready: true }))
 
 vi.mock("@/backend", () => {
   const backend = {
@@ -46,10 +49,21 @@ vi.mock("@/backend", () => {
 vi.mock("@/env", () => ({
   env: { NODE_ENV: "development", BOT_TOKEN: "x", BACKEND_URL: "localhost", INFLUXDB_URL: "http://localhost" },
 }))
-// offline Redis: storage adapters fall back to memory
 vi.mock("@/redis", async () => {
   const { EventEmitter } = await import("node:events")
-  return { redis: Object.assign(new EventEmitter(), { isOpen: false, isReady: false }) }
+  const entries = new Map<string, string>()
+  return {
+    redis: Object.defineProperty(
+      Object.assign(new EventEmitter(), {
+        isOpen: true,
+        get: async (key: string) => entries.get(key) ?? null,
+        set: async (key: string, value: string) => entries.set(key, value),
+        del: async (key: string) => Number(entries.delete(key)),
+      }),
+      "isReady",
+      { get: () => redisState.ready }
+    ),
+  }
 })
 vi.mock("@/modules", () => {
   const noop: object = new Proxy({}, { get: () => async () => {} })
@@ -255,6 +269,34 @@ describe("bot commands: access", () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(tg.calls.slice(calls).map((c) => c.method)).not.toContain("deleteMyCommands")
     expect(tg.menuCommandsOf(user, group)).toContain("ban")
+  })
+
+  it("removes revoked commands after Redis recovers", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    const warn = vi.spyOn(logger, "warn")
+    try {
+      const user = withPermissions("revoked during Redis outage", [PERMISSION.moderate])
+      await tg.send(bot, user, "/search", { chat: group })
+      await vi.waitFor(() => expect(tg.menuCommandsOf(user, group)).toContain("ban"))
+
+      redisState.ready = false
+      idp.permissions.delete(user.id)
+      await tg.send(bot, user, "/help", { chat: group })
+      await vi.waitFor(() =>
+        expect(warn).toHaveBeenCalledWith(expect.anything(), "[ManagedCommands] could not update the commands menu")
+      )
+      expect(tg.menuCommandsOf(user, group)).toContain("ban")
+
+      redisState.ready = true
+      redis.emit("ready")
+      vi.setSystemTime(Date.now() + 61_000)
+      await tg.send(bot, user, "/help", { chat: group })
+      await vi.waitFor(() => expect(tg.menuCommandsOf(user, group)).not.toContain("ban"))
+    } finally {
+      redisState.ready = true
+      warn.mockRestore()
+      vi.useRealTimers()
+    }
   })
 
   it("looks up nothing for ordinary messages in groups, and asks Telegram for admins only when it matters", async () => {

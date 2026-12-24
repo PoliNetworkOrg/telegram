@@ -30,6 +30,7 @@ const menuStorage = new RedisFallbackAdapter<StoredCommandsMenu>({
   redis,
   prefix: "managed-commands:menus",
   // a missing entry is taken as the default menu: a custom one must never be forgotten, or it could not be removed
+  requireRedisForRead: true,
   ttl: ({ commands }) => (commands ? Number.POSITIVE_INFINITY : 60 * 60 * 24 * 30),
   logger,
 })
