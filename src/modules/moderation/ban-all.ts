@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { type ConnectionOptions, FlowProducer, type Job, Queue, Worker } from "bullmq"
+import { type ConnectionOptions, FlowProducer, type Job, Queue, type Worker } from "bullmq"
 import { env } from "@/env"
 import { Module } from "@/lib/modules"
 import { logger } from "@/logger"
@@ -7,7 +7,7 @@ import { connectionLost, redis } from "@/redis"
 import { serialize } from "@/utils/serialize"
 import { throttleAsyncByKey } from "@/utils/throttle"
 import type { ModuleShared } from "@/utils/types"
-import { runWorkerWithRecovery } from "@/utils/worker-recovery"
+import { PatientWorker, runWorkerWithRecovery } from "@/utils/worker-recovery"
 import { modules } from ".."
 import type { AuditBasis } from "../audit"
 import { type BanAll, type BanAllState, isBanAllState } from "../tg-logger/ban-all"
@@ -75,7 +75,7 @@ export class BanAllQueue extends Module<ModuleShared> {
    *
    * Has no context about the ban all, just executes the commands it receives
    */
-  private executor: WorkerFor<BanJob> = new Worker(
+  private executor: WorkerFor<BanJob> = new PatientWorker(
     CONFIG.EXECUTOR_QUEUE,
     async (job) =>
       executeBanAllJob(this.shared.api, job, (userId, chatId) =>
@@ -90,7 +90,7 @@ export class BanAllQueue extends Module<ModuleShared> {
    * Listens for completed child jobs and updates the parent job progress
    * When all child jobs are completed, the parent job is marked as completed
    */
-  private orchestrator: WorkerFor<BanAllJob> = new Worker(
+  private orchestrator: WorkerFor<BanAllJob> = new PatientWorker(
     CONFIG.ORCHESTRATOR_QUEUE,
     async (job) => {
       // Recover the enqueue audit after a crash; the key makes repeated recovery harmless.
