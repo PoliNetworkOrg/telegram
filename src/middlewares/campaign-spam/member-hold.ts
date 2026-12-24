@@ -1,4 +1,5 @@
 import type { ChatMemberRestricted, ChatPermissions } from "grammy/types"
+import { logger } from "@/logger"
 import { changeMember } from "@/modules/moderation/member-status"
 import {
   endOf,
@@ -96,6 +97,22 @@ async function putBack(api: MemberApi, chatId: number, userId: number, { before,
   })
 }
 
+/**
+ * Puts back what a hold replaced, trying twice. No card can lift the hold if both fail, so the log says who may still
+ * have it.
+ */
+async function putBackOrReport(api: MemberApi, chatId: number, userId: number, outcome: HoldOutcome) {
+  try {
+    await putBack(api, chatId, userId, outcome).catch(() => putBack(api, chatId, userId, outcome))
+  } catch (error) {
+    logger.error(
+      { error, actorId: userId, chatId },
+      "[CampaignSpam] Hold not undone; the account may stay restricted until /unmute"
+    )
+    throw error
+  }
+}
+
 /** Restricts an account under review, unless that would loosen or shorten the restriction already in force. */
 export async function applyHold(
   api: MemberApi,
@@ -118,7 +135,7 @@ export async function applyHold(
       })
     } catch (error) {
       // Telegram may have applied it before failing.
-      await putBack(api, chatId, userId, outcome).catch(() => {})
+      await putBackOrReport(api, chatId, userId, outcome).catch(() => {})
       throw error
     }
     return outcome
@@ -127,7 +144,7 @@ export async function applyHold(
 
 /** Undoes a hold whose review could not be opened. */
 export async function undoHold(api: MemberApi, chatId: number, userId: number, outcome: HoldOutcome): Promise<void> {
-  if (outcome.applied) await changeMember(chatId, userId, () => putBack(api, chatId, userId, outcome))
+  if (outcome.applied) await changeMember(chatId, userId, () => putBackOrReport(api, chatId, userId, outcome))
 }
 
 /** Lifts the temporary text-only hold that older versions gave to every new member, and nothing else. */
