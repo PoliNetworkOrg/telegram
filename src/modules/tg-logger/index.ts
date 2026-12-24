@@ -44,8 +44,9 @@ type Topics = {
 
 function fmtGrantActor(actor: Types.GrantActor): string {
   if ("id" in actor) return fmtUser(actor)
+  // Plain text: the template it is put in escapes it once.
   return actor.telegramId === null
-    ? fmt(({ n }) => n`${actor.displayName}`)
+    ? actor.displayName
     : fmtUser({ id: actor.telegramId, first_name: actor.displayName })
 }
 
@@ -158,7 +159,11 @@ export class TgLogger extends Module<ModuleShared> {
       disable_notification: false,
     })
 
-    if (!reportMsg) return "ERROR"
+    if (!reportMsg) {
+      // Nobody was notified: let the next report try again.
+      await this.reportStorage.delete(reportKey).catch(() => {})
+      return "ERROR"
+    }
     await modules.get("moderationItems").open(reportItem(itemId, report), { messageId: reportMsg.message_id })
 
     const copies = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])

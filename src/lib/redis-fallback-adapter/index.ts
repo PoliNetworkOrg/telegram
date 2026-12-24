@@ -52,7 +52,7 @@ export class RedisFallbackAdapter<
   private prefix: string
   // In-memory cache used when Redis is not available
   private memoryCache: Map<string, T> = new Map()
-  // temporary store for keys that need to be deleted once redis is back (used when delete does not find the key in memoryCache)
+  // temporary store for keys that need to be deleted once redis is back (a later write takes the key out)
   private deletions: Set<string> = new Set()
   private redisClient: RedisClientType<M, F, S>
   private logger: Logger = defaultLogger
@@ -151,6 +151,8 @@ export class RedisFallbackAdapter<
       await this._write(key, value)
     } else {
       this.memoryCache.set(key, value)
+      // Written again after a deletion: the reconnection must not delete it
+      this.deletions.delete(key)
     }
   }
 
@@ -158,8 +160,9 @@ export class RedisFallbackAdapter<
     if (this.ready()) {
       await this._delete(key)
     } else {
-      // Try to delete from memory cache, if not found add to deletions set
-      if (!this.memoryCache.delete(key)) this.deletions.add(key)
+      // Queued even when found in memory: Redis may hold an older value of the key
+      this.memoryCache.delete(key)
+      this.deletions.add(key)
     }
   }
 
