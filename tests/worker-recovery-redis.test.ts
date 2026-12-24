@@ -40,28 +40,33 @@ describe.skipIf(!redisUrl)("BullMQ workers while Redis answers with errors", () 
   })
 
   afterEach(async () => {
-    await admin.configSet("maxmemory", "0")
     // A failed test may leave them running.
-    recovery.abort()
-    await worker.close()
-    await queue.obliterate({ force: true })
-    await queue.close()
-    await admin.quit()
+    recovery?.abort()
+    try {
+      await admin.configSet("maxmemory", "0")
+      await worker.close()
+      await queue.obliterate({ force: true })
+    } finally {
+      // Also when Redis or the setup failed.
+      await Promise.allSettled([worker?.close(), queue?.close(), admin.isOpen ? admin.quit() : undefined])
+    }
   })
 
   const start = () => void runWorkerWithRecovery(worker, recovery.signal, onError)
+  const firstError = () => vi.waitFor(() => expect(onError).toHaveBeenCalled(), { timeout: 15_000 })
 
   it("goes on when the errors came while it was idle, and closes", async () => {
+    const isIdle = new Promise<void>((resolve) => worker.once("drained", resolve))
     start()
-    await wait(500)
+    await isIdle
     await admin.configSet("maxmemory", "1")
-    await wait(8_000)
+    await firstError()
+    await wait(6_000) // long enough for more errors
     await admin.configSet("maxmemory", "0")
 
     const names = ["a", "b", "c", "d", "e"]
     await queue.addBulk(names.map((name) => ({ name, data: {} })))
     await vi.waitFor(() => expect(runs.toSorted()).toEqual(names), { timeout: 30_000 })
-    expect(onError).toHaveBeenCalled()
     await Promise.race([worker.close(), wait(6_000).then(() => Promise.reject(new Error("Still closing")))])
   }, 60_000)
 
@@ -69,11 +74,11 @@ describe.skipIf(!redisUrl)("BullMQ workers while Redis answers with errors", () 
     await queue.add("waiting", {})
     await admin.configSet("maxmemory", "1")
     start()
+    await firstError()
     await wait(6_000)
-    expect(onError).toHaveBeenCalled()
     expect(onError.mock.calls.length).toBeLessThan(5)
     await Promise.race([worker.close(), wait(6_000).then(() => Promise.reject(new Error("Still closing")))])
     expect(runs).toEqual([])
     expect(await queue.getWaitingCount()).toBe(1)
-  }, 20_000)
+  }, 40_000)
 })
