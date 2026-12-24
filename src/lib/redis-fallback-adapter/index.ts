@@ -34,10 +34,14 @@ interface RedisFallbackAdapterOptions<T, M extends RedisModules, F extends Redis
   logger?: Logger
 }
 
+/** A value to store until `expiresAt`, in ms, or a deletion: a change that expired from the start. */
+type Change = { json: string; expiresAt: number }
+const SYNC_RETRY_DELAY_MS = 5000
+
 /**
  * A storage adapter that uses Redis as primary storage, but falls back to in-memory
- * storage if Redis is not available, syncing the in-memory data to Redis once
- * the connection is re-established.
+ * storage if Redis is not available or refuses a change (e.g. it is still loading its data), syncing the in-memory
+ * data to Redis as soon as it accepts it.
  *
  * _Compatible with grammy's StorageAdapter interface_
  */
@@ -50,12 +54,14 @@ export class RedisFallbackAdapter<
 {
   private static instanceCount = 0
   private prefix: string
-  // In-memory cache used when Redis is not available
-  private memoryCache: Map<string, T> = new Map()
-  // temporary store for keys that need to be deleted once redis is back (a later write takes the key out)
-  private deletions: Set<string> = new Set()
+  /** The latest change of each key that Redis does not have yet. Empty while all is well. */
+  private pending: Map<string, Change> = new Map()
+  private syncing = false
+  /** Whether the last sync left something behind, to report it only once. */
+  private syncFailed = false
+  private retryTimer: ReturnType<typeof setTimeout> | undefined
   private redisClient: RedisClientType<M, F, S>
-  private logger: Logger = defaultLogger
+  private logger: Logger
 
   constructor(private options: RedisFallbackAdapterOptions<T, M, F, S>) {
     const prefix = options.prefix ?? `redis-fb-adapter-${RedisFallbackAdapter.instanceCount++}`
@@ -63,6 +69,7 @@ export class RedisFallbackAdapter<
       prefix.slice(0, -1)
     }
     this.prefix = prefix
+    this.logger = options.logger ?? defaultLogger
     if (options.redis instanceof EventEmitter) {
       // RedisClient extends event emitter :)
       this.redisClient = options.redis
@@ -72,7 +79,11 @@ export class RedisFallbackAdapter<
     }
 
     this.redisClient.on("ready", () => {
-      void this.flushMemoryCache()
+      void this.sync()
+    })
+    this.redisClient.on("end", () => {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = undefined
     })
   }
 
@@ -89,88 +100,85 @@ export class RedisFallbackAdapter<
     }
   }
 
-  private stringify(obj: T): string {
-    return JSON.stringify(obj)
-  }
-
   private getKey(k: string): string {
     return `${this.prefix}:${k}`
   }
 
-  /** Whether Redis is reachable. While it is not, entries stored in Redis read as missing. */
+  /** Whether Redis is reachable. While it is not, only the entries still in memory are found. */
   ready(): boolean {
     return this.redisClient.isOpen && this.redisClient.isReady
   }
 
   /**
-   * Flush the in-memory cache to Redis. Called automatically when the Redis
-   * connection is re-established.
+   * Sends all pending changes to Redis: when the connection is established, and again later if some were refused.
+   * Commands keep their order on the connection, so a change made meanwhile always lands after the ones sent here.
    */
-  private async flushMemoryCache() {
-    // write all memoryCache entries to redis
-    await Promise.all(this.memoryCache.entries().map(([key, value]) => this._write(key, value)))
-    this.memoryCache.clear()
-    // delete all keys that were marked for deletion while redis was down
-    await Promise.all(this.deletions.values().map((k) => this._delete(k)))
-    this.deletions.clear()
+  private async sync() {
+    if (this.syncing || this.pending.size === 0 || !this.ready()) return
+    this.syncing = true
+    const results = await Promise.allSettled(Array.from(this.pending, ([key, change]) => this.send(key, change)))
+    this.syncing = false
+
+    const failure = results.find((result) => result.status === "rejected")
+    if (failure && !this.syncFailed)
+      this.logger.error({ err: failure.reason }, `[STORAGE_ADAPTER(${this.prefix})] sync incomplete, retrying`)
+    this.syncFailed = failure !== undefined
+    if (this.pending.size > 0) this.syncLater()
   }
 
-  /**
-   * Writes a value to Redis.
-   *
-   * Sets an expiry if ttl is set in options.
-   * @param key The key to write to.
-   * @param value The value to write.
-   */
-  private async _write(key: string, value: T) {
-    const { ttl: option } = this.options
-    const ttl = typeof option === "function" ? option(value) : option
+  private syncLater() {
+    // Without a connection there is nothing to wait for: the next one starts a sync
+    if (this.retryTimer || !this.ready()) return
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined
+      void this.sync()
+    }, SYNC_RETRY_DELAY_MS)
+    this.retryTimer.unref()
+  }
+
+  /** Sends a change to Redis, which is pending until Redis has it or a newer one replaces it. */
+  private async send(key: string, change: Change) {
+    const ttl = Math.ceil((change.expiresAt - Date.now()) / 1000)
+    if (ttl <= 0) await this.redisClient.del(this.getKey(key))
     // One command: an entry never stays without its expiry
-    await this.redisClient.set(this.getKey(key), this.stringify(value), ttl ? { EX: ttl } : undefined)
+    else await this.redisClient.set(this.getKey(key), change.json, Number.isFinite(ttl) ? { EX: ttl } : undefined)
+    if (this.pending.get(key) === change) this.pending.delete(key)
   }
 
-  /**
-   * Deletes a key from Redis.
-   * @param key The key to delete.
-   */
-  private async _delete(key: string) {
-    await this.redisClient.del(this.getKey(key))
+  private async apply(key: string, change: Change) {
+    this.pending.set(key, change)
+    if (!this.ready()) return
+    // Whatever the reason, the change is safe in memory
+    await this.send(key, change).catch(() => this.syncLater())
+  }
+
+  /** The pending value of a key, null if it is pending deletion or expired, undefined if Redis has the last word. */
+  private readPending(key: string): string | null | undefined {
+    const change = this.pending.get(key)
+    return change && (change.expiresAt > Date.now() ? change.json : null)
   }
 
   async read(key: string): Promise<T | undefined> {
-    if (this.ready()) {
-      const v = await this.redisClient.get(this.getKey(key))
-      return v ? this.parse(v) : undefined
-    } else {
-      return this.memoryCache.get(key)
-    }
+    let json = this.readPending(key)
+    if (json === undefined && this.ready()) json = await this.redisClient.get(this.getKey(key))
+    return json ? this.parse(json) : undefined
   }
 
   async write(key: string, value: T): Promise<void> {
-    if (this.ready()) {
-      await this._write(key, value)
-    } else {
-      this.memoryCache.set(key, value)
-      // Written again after a deletion: the reconnection must not delete it
-      this.deletions.delete(key)
-    }
+    const { ttl: option } = this.options
+    const ttl = typeof option === "function" ? option(value) : option
+    // The time spent in memory counts too
+    const expiresAt = ttl ? Date.now() + ttl * 1000 : Number.POSITIVE_INFINITY
+    await this.apply(key, { json: JSON.stringify(value), expiresAt })
   }
 
   async delete(key: string): Promise<void> {
-    if (this.ready()) {
-      await this._delete(key)
-    } else {
-      // Queued even when found in memory: Redis may hold an older value of the key
-      this.memoryCache.delete(key)
-      this.deletions.add(key)
-    }
+    await this.apply(key, { json: "", expiresAt: 0 })
   }
 
   async has(key: string): Promise<boolean> {
-    if (this.ready()) {
-      return (await this.redisClient.exists(this.getKey(key))) > 0
-    } else {
-      return this.memoryCache.has(key)
-    }
+    const json = this.readPending(key)
+    if (json !== undefined) return json !== null
+    return this.ready() && (await this.redisClient.exists(this.getKey(key))) > 0
   }
 }

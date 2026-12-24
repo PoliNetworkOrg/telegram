@@ -136,7 +136,8 @@ const terminate = once(async (signal: NodeJS.Signals) => {
   if (runner.isRunning()) await runner.stop()
   // Keep Redis available until buffered storage and the audit worker have stopped.
   await Promise.allSettled([MessageUserStorage.getInstance().sync(), modules.stop()])
-  await redis.quit().catch((error: unknown) => logger.warn({ error }, "[REDIS] shutdown failed"))
+  // Not quit(): it waits for a reply, which never comes while Redis is away. What had to be saved was awaited above.
+  await redis.disconnect().catch((error: unknown) => logger.warn({ error }, "[REDIS] shutdown failed"))
   logger.info("Bot stopped!")
   process.exit(0)
 })
