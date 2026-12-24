@@ -98,7 +98,11 @@ function setup(
   const ran: { trigger: string; userId: number; chatId: number; authorization: TestAccess["authorization"] }[] = []
   const commands = new ManagedCommands<Ctx, CommandScopedContext, TestAccess>({
     hooks: options.hooks ?? {},
-    menus: { blocking: true, refreshAfterMs: options.refreshAfterMs ?? 0 },
+    menus: {
+      blocking: true,
+      refreshAfterMs: options.refreshAfterMs ?? 0,
+      isOpenToGroupAdmins: ({ permissions }) => !permissions?.required?.length || permissions.groupAdminsToo === true,
+    },
     authorize: async ({ context, command, isGroupAdmin }) => {
       const required = command.permissions?.required ?? []
       if (!required.length) return { allowed: true, basis: null }
@@ -362,12 +366,21 @@ describe("ManagedCommands: commands menus", () => {
     expect(first.called("setMyCommands").map((c) => (c.payload.scope as { type: string }).type)).toEqual([
       "all_private_chats",
       "all_group_chats",
+      "all_chat_administrators",
     ])
     expect(env.tg.menuCommandsOf(env.users.nobody)).toEqual(["start", "search", "help"])
     expect(env.tg.menuCommandsOf(env.users.nobody, env.groups.plain)).toEqual(["search", "report", "help"])
+    env.tg.setAdmin(env.groups.plain, env.users.admin)
+    expect(env.tg.menuCommandsOf(env.users.admin, env.groups.plain)).toEqual([
+      "search",
+      "report",
+      "ban",
+      "warn",
+      "help",
+    ])
 
     // only once
-    const second = await env.tg.send(bot, env.users.mod, "hello", { chat: env.groups.plain })
+    const second = await env.tg.send(bot, env.users.mod, "/search", { chat: env.groups.plain })
     expect(second.called("setMyCommands").map((c) => (c.payload.scope as { type: string }).type)).toEqual([
       "chat_member",
     ])
@@ -375,13 +388,11 @@ describe("ManagedCommands: commands menus", () => {
 
   it("gives users who can run more commands their own menu, only where it differs", async () => {
     const inPrivate = await env.tg.send(bot, env.users.nobody, "hello")
-    expect(inPrivate.called("setMyCommands")).toHaveLength(2) // the defaults only
-    const inGroup = await env.tg.send(bot, env.users.nobody, "hello", { chat: env.groups.plain })
-    expect(inGroup.called("getChatMember")).toHaveLength(1)
-    expect(inGroup.called("setMyCommands")).toEqual([])
-    expect(inGroup.called("deleteMyCommands")).toEqual([])
+    expect(inPrivate.called("setMyCommands")).toHaveLength(3) // the defaults only
+    const inGroup = await env.tg.send(bot, env.users.nobody, "/search", { chat: env.groups.plain })
+    expect(inGroup.calls).toEqual([])
 
-    await env.tg.send(bot, env.users.mod, "hello", { chat: env.groups.plain })
+    await env.tg.send(bot, env.users.mod, "/search", { chat: env.groups.plain })
     expect(env.tg.menuCommandsOf(env.users.mod, env.groups.plain)).toEqual(["search", "report", "ban", "warn", "help"])
     await env.tg.send(bot, env.users.mod, "hello")
     expect(env.tg.menuCommandsOf(env.users.mod)).toEqual(["start", "search", "warn", "help"])
@@ -389,21 +400,56 @@ describe("ManagedCommands: commands menus", () => {
     expect(env.tg.menuCommandsOf(env.users.mod, env.groups.allowed)).toEqual(["search", "report", "help"])
   })
 
-  it("does not recompute a menu until it is due, unless the user asks for /help", async () => {
-    env.tg.setAdmin(env.groups.plain, env.users.admin)
-    const first = await env.tg.send(bot, env.users.admin, "hello", { chat: env.groups.plain })
-    expect(first.called("getChatMember")).toHaveLength(1)
-    expect(env.tg.menuCommandsOf(env.users.admin, env.groups.plain)).toContain("ban")
+  it("leaves group admins to Telegram, without asking who they are", async () => {
+    const { admin } = env.users
+    const { plain } = env.groups
+    env.tg.setAdmin(plain, admin)
+    const search = await env.tg.send(bot, admin, "/search", { chat: plain })
+    expect(search.called("getChatMember")).toEqual([])
+    expect(env.tg.menuCommandsOf(admin, plain)).toContain("ban")
 
-    env.tg.removeAdmin(env.groups.plain, env.users.admin)
-    const second = await env.tg.send(bot, env.users.admin, "hello", { chat: env.groups.plain })
+    // no refresh needed when they are demoted
+    env.tg.removeAdmin(plain, admin)
+    expect(env.tg.menuCommandsOf(admin, plain)).toEqual(["search", "report", "help"])
+  })
+
+  it("gives an admin with more permissions a menu with both", async () => {
+    const { secretHolder } = env.users
+    const { plain } = env.groups
+    env.tg.setAdmin(plain, secretHolder)
+    const search = await env.tg.send(bot, secretHolder, "/search", { chat: plain })
+    expect(search.called("getChatMember")).toHaveLength(1)
+    expect(env.tg.menuCommandsOf(secretHolder, plain)).toEqual(["search", "report", "audit", "ban", "warn", "help"])
+  })
+
+  it("does nothing for messages in groups that are not commands of the bot", async () => {
+    await env.tg.send(bot, env.users.nobody, "hello") // sets the defaults
+    const lookups = env.lookups()
+    for (const text of ["hello", "/unknown", "/search@another_bot", "see /search"]) {
+      const { calls } = await env.tg.send(bot, env.users.mod, text, { chat: env.groups.plain })
+      expect(calls, text).toEqual([])
+    }
+    expect(env.lookups()).toBe(lookups)
+
+    await env.tg.send(bot, env.users.mod, "/search@test_bot", { chat: env.groups.plain })
+    expect(env.tg.menuCommandsOf(env.users.mod, env.groups.plain)).toContain("ban")
+  })
+
+  it("does not recompute a menu until it is due, unless the user asks for /help", async () => {
+    const { mod } = env.users
+    const { plain } = env.groups
+    await env.tg.send(bot, mod, "/search", { chat: plain })
+    expect(env.tg.menuCommandsOf(mod, plain)).toContain("ban")
+
+    env.idp.delete(mod.id)
+    const second = await env.tg.send(bot, mod, "/search", { chat: plain })
     expect(second.calls).toEqual([])
-    expect(env.tg.menuCommandsOf(env.users.admin, env.groups.plain)).toContain("ban")
+    expect(env.tg.menuCommandsOf(mod, plain)).toContain("ban")
 
     // /help refreshes the menu, back to the default one
-    const help = await env.tg.send(bot, env.users.admin, "/help", { chat: env.groups.plain })
+    const help = await env.tg.send(bot, mod, "/help", { chat: plain })
     expect(help.called("deleteMyCommands")).toHaveLength(1)
-    expect(env.tg.menuCommandsOf(env.users.admin, env.groups.plain)).toEqual(["search", "report", "help"])
+    expect(env.tg.menuCommandsOf(mod, plain)).toEqual(["search", "report", "help"])
   })
 
   it("picks up permission changes once the menu is due again", async () => {
@@ -445,6 +491,7 @@ describe("ManagedCommands: commands menus", () => {
       expect(retry.called("setMyCommands").map((c) => (c.payload.scope as { type: string }).type)).toEqual([
         "all_private_chats",
         "all_group_chats",
+        "all_chat_administrators",
       ])
     } finally {
       vi.useRealTimers()
@@ -461,24 +508,22 @@ describe("ManagedCommands: commands menus", () => {
         }
         return true
       })
-      env.tg.setAdmin(env.groups.plain, env.users.admin)
-
-      const failed = await env.tg.send(bot, env.users.admin, "hello", { chat: env.groups.plain })
-      expect(failed.called("setMyCommands")).toHaveLength(3) // the defaults and the user's own
+      const failed = await env.tg.send(bot, env.users.mod, "/search", { chat: env.groups.plain })
+      expect(failed.called("setMyCommands")).toHaveLength(4) // the defaults and the user's own
       fail = false
 
       // no Telegram calls and no permission checks for this user and chat while waiting
       const lookups = env.lookups()
-      const waiting = await env.tg.send(bot, env.users.admin, "hello", { chat: env.groups.plain })
+      const waiting = await env.tg.send(bot, env.users.mod, "/search", { chat: env.groups.plain })
       expect(waiting.calls).toEqual([])
       expect(env.lookups()).toBe(lookups)
 
       // the same user elsewhere, and other users in the same chat, are not held back
-      const other = await env.tg.send(bot, env.users.mod, "hello", { chat: env.groups.plain })
+      const other = await env.tg.send(bot, env.users.secretHolder, "/search", { chat: env.groups.plain })
       expect(other.called("setMyCommands")).toHaveLength(1)
 
       vi.setSystemTime(Date.now() + 61_000)
-      const retry = await env.tg.send(bot, env.users.admin, "hello", { chat: env.groups.plain })
+      const retry = await env.tg.send(bot, env.users.mod, "/search", { chat: env.groups.plain })
       expect(retry.called("getChatMember")).toHaveLength(1)
       expect(retry.called("setMyCommands")).toHaveLength(1)
     } finally {
@@ -494,7 +539,9 @@ describe("ManagedCommands: menus under failures and concurrency", () => {
     const commands = new ManagedCommands<Ctx, CommandScopedContext, AccessControl>({
       authorize: async ({ command }) => (command.permissions ? isModerator() : { allowed: true }),
       menus: { blocking, refreshAfterMs: 60_000, onError },
-    }).createCommand({ trigger: "ban", scope: "group", permissions: {}, handler: async () => {} })
+    })
+      .createCommand({ trigger: "hi", scope: "group", handler: async () => {} })
+      .createCommand({ trigger: "ban", scope: "group", permissions: {}, handler: async () => {} })
     return { tg, onError, bot: tg.createBot<Ctx>((b) => b.use(commands)), user: tg.user("Mod"), group: tg.group("G") }
   }
 
@@ -507,44 +554,43 @@ describe("ManagedCommands: menus under failures and concurrency", () => {
       let decide: () => Promise<{ allowed: boolean; unavailable?: boolean }> = async () => ({ allowed: true })
       const { tg, onError, user, group, ...env } = moderated(() => decide())
       const bot = await env.bot
-      await tg.send(bot, user, "hello", { chat: group })
-      expect(tg.menuCommandsOf(user, group)).toEqual(["ban", "help"])
+      await tg.send(bot, user, "/hi", { chat: group })
+      expect(tg.menuCommandsOf(user, group)).toEqual(["hi", "ban", "help"])
 
       decide = failure
       vi.setSystemTime(Date.now() + 61_000)
-      const outage = await tg.send(bot, user, "hello", { chat: group })
+      const outage = await tg.send(bot, user, "/hi", { chat: group })
       expect(outage.calls).toEqual([])
       expect(onError).toHaveBeenCalledTimes(1)
-      expect(tg.menuCommandsOf(user, group)).toEqual(["ban", "help"])
+      expect(tg.menuCommandsOf(user, group)).toEqual(["hi", "ban", "help"])
 
       // an actual denial, once the wait is over, removes the command
       decide = async () => ({ allowed: false })
       vi.setSystemTime(Date.now() + 61_000)
-      await tg.send(bot, user, "hello", { chat: group })
-      expect(tg.menuCommandsOf(user, group)).toEqual(["help"])
+      await tg.send(bot, user, "/hi", { chat: group })
+      expect(tg.menuCommandsOf(user, group)).toEqual(["hi", "help"])
     } finally {
       vi.useRealTimers()
     }
   })
 
   it("never lets an older decision overwrite a newer one", async () => {
-    const decisions: ((decision: { allowed: boolean }) => void)[] = []
-    const { tg, user, group, ...env } = moderated(() => new Promise((resolve) => decisions.push(resolve)), false)
+    let decideFirst: (decision: { allowed: boolean }) => void = () => {}
+    const first = new Promise<{ allowed: boolean }>((resolve) => {
+      decideFirst = resolve
+    })
+    const isModerator = vi.fn(async () => ({ allowed: false })).mockReturnValueOnce(first)
+    const { tg, user, group, ...env } = moderated(isModerator, false)
     const bot = await env.bot
 
-    await tg.send(bot, user, "hello", { chat: group })
-    await vi.waitFor(() => expect(decisions).toHaveLength(1))
+    await tg.send(bot, user, "/hi", { chat: group })
+    await vi.waitFor(() => expect(isModerator).toHaveBeenCalledTimes(1))
     // access is revoked while the first refresh is still pending
-    const help = tg.send(bot, user, "/help", { chat: group })
-    await vi.waitFor(() => expect(decisions).toHaveLength(2)) // the /help reply, its refreshes wait for the first one
-    decisions[1]({ allowed: false })
-    await help
-    expect(decisions).toHaveLength(2)
+    await tg.send(bot, user, "/help", { chat: group })
 
-    decisions[0]({ allowed: true })
-    await vi.waitFor(() => expect(decisions).toHaveLength(3))
-    decisions[2]({ allowed: false })
-    await vi.waitFor(() => expect(tg.menuCommandsOf(user, group)).toEqual(["help"]))
+    decideFirst({ allowed: true })
+    await vi.waitFor(() => expect(tg.calls.map((c) => c.method)).toContain("deleteMyCommands"))
+    expect(tg.menuCommandsOf(user, group)).toEqual(["hi", "help"])
   })
 
   it("sends a user's menu once when /help is what triggers it", async () => {
@@ -564,12 +610,12 @@ describe("ManagedCommands: menus under failures and concurrency", () => {
       })
       const bot = await env.bot
       await tg.send(bot, user, "hello")
-      expect(onError).toHaveBeenCalledTimes(2)
+      expect(onError).toHaveBeenCalledTimes(3)
 
       vi.setSystemTime(Date.now() + 61_000)
       expect((await tg.send(bot, user, "hello")).called("setMyCommands")).toEqual([])
       vi.setSystemTime(Date.now() + 60_000)
-      expect((await tg.send(bot, user, "hello")).called("setMyCommands")).toHaveLength(2)
+      expect((await tg.send(bot, user, "hello")).called("setMyCommands")).toHaveLength(3)
     } finally {
       vi.useRealTimers()
     }

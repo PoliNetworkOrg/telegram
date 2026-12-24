@@ -46,6 +46,7 @@ import {
   HELP_TRIGGER,
   type HelpSection,
   isAvailable,
+  sameMenu,
   toMenu,
 } from "./help"
 
@@ -163,18 +164,28 @@ export interface IManagedCommandsOptions<
    * Keeps the Telegram commands menu of each user in line with the commands they can run, or `false` to leave the
    * menus alone. See {@link CommandsMenuOptions}.
    */
-  menus?: CommandsMenuOptions | false
+  menus?: CommandsMenuOptions<TAccess> | false
 }
 
 /** The menu last given to a user in a chat: their own commands, or `null` for the default menu of the chat type */
 export type StoredCommandsMenu = { commands: BotCommand[] | null; checkedAt: number }
 
 /**
- * Every chat type gets a default menu with the commands anyone can run (the ones without `permissions`). When a user
- * sends a message, the commands they can run in that chat are computed with the same checks that gate their
- * execution, and if they differ from the default the user gets their own menu in that chat.
+ * Private chats and groups get a default menu with the commands anyone can run (the ones without `permissions`), and
+ * group admins one that adds the commands open to them: Telegram itself knows who they are.
+ *
+ * The commands a user can run in a chat are computed with the same checks that gate their execution, and if they
+ * differ from the default the user gets their own menu there. This happens when they write in private chat, but only
+ * when they use a command in groups: ordinary messages in large groups cost nothing.
  */
-export interface CommandsMenuOptions {
+export interface CommandsMenuOptions<TAccess extends AccessControl = DefaultAccessControl> {
+  /**
+   * Whether any group admin may run a command that has `permissions`, to list it in the default menu of group admins.
+   * It must agree with `authorize`: the menus stay right if it does not, but every user who runs a command gets their
+   * own. Commands limited by group allow/deny lists are never listed there.
+   * @default the commands with `allowGroupAdmins`
+   */
+  isOpenToGroupAdmins?: (command: AnyCommand<Context, TAccess>) => boolean
   /**
    * Remembers the menu last given to each user in each chat, so that it is sent to Telegram only when it changes.
    *
@@ -249,7 +260,7 @@ export class ManagedCommands<
   private hooks: ManagedCommandsHooks<OC, C, TAccess>
   private adapter: ConversationStorage<OC, ConversationData>
   private registeredTriggers = new Set<string>()
-  private menus: Required<CommandsMenuOptions> | null
+  private menus: Required<CommandsMenuOptions<TAccess>> | null
   private defaultMenus: Promise<void> | null = null
   /** When the default menus can be tried again after failing */
   private defaultMenusRetryAt = 0
@@ -392,6 +403,9 @@ export class ManagedCommands<
             blocking: options?.menus?.blocking ?? false,
             retryAfterMs: options?.menus?.retryAfterMs ?? 60 * 1000,
             onError: options?.menus?.onError ?? (() => {}),
+            isOpenToGroupAdmins:
+              options?.menus?.isOpenToGroupAdmins ??
+              ((cmd) => isAllowedInGroups(cmd) && cmd.permissions?.allowGroupAdmins === true),
           }
     // /help is handled below, no command can take its trigger
     this.registeredTriggers.add(HELP_TRIGGER)
@@ -400,7 +414,7 @@ export class ManagedCommands<
       const { blocking } = this.menus
       this.composer.use(async (ctx, next) => {
         const defaults = this.setDefaultMenus(ctx.api)
-        const user = ctx.message ? this.syncUserMenu(ctx) : Promise.resolve()
+        const user = this.mayNeedOwnMenu(ctx) ? this.syncUserMenu(ctx) : Promise.resolve()
         if (blocking) await Promise.all([defaults, user])
         return next()
       })
@@ -514,15 +528,17 @@ export class ManagedCommands<
    * Scope is checked separately, see {@link ManagedCommands.isInScope}.
    *
    * This is the only path to running a command, and `/help` and the menus use it too.
+   * @param isGroupAdmin replaces the actual admin status of the user, to decide on a hypothetical one
    */
   private async decideHere(
     command: AnyCommand<Context, TAccess>,
-    ctx: CommandContext<OC>
+    ctx: CommandContext<OC>,
+    isGroupAdmin = this.isGroupAdminHere(ctx)
   ): Promise<TAccess["authorization"] | null> {
     const chat = ctx.chat
     if ((chat.type === "group" || chat.type === "supergroup") && !ManagedCommands.isEnabledInGroup(command, chat.id))
       return null
-    return this.authorizeWith(command, ctx, this.isGroupAdminHere(ctx))
+    return this.authorizeWith(command, ctx, isGroupAdmin)
   }
 
   /** Whether the sender of the update can run the command in the chat of the update, exactly as when invoking it */
@@ -587,20 +603,42 @@ export class ManagedCommands<
   }
 
   /**
-   * The commands the sender of the update can run in the chat of the update. Unlike `/help`, which hides what cannot
+   * The menu with the commands the sender of the update can run in its chat. Unlike `/help`, which hides what cannot
    * be decided right now, it throws: the result is remembered, and must not turn an outage into a denial.
    */
-  private async commandsAvailableHere(ctx: CommandContext<OC>): Promise<AnyCommand<Context, TAccess>[]> {
+  private async menuHere(ctx: CommandContext<OC>, isGroupAdmin?: () => Promise<boolean>): Promise<BotCommand[]> {
     const available: AnyCommand<Context, TAccess>[] = []
     // one at a time, to stop at the first failure
     for (const cmd of this.getCommands()) {
       if (!ManagedCommands.isInScope(cmd, ctx.chat.type)) continue
-      const decision = await this.decideHere(cmd, ctx)
+      const decision = await this.decideHere(cmd, ctx, isGroupAdmin)
       if (decision?.unavailable)
         throw new Error(`Cannot decide on /${ManagedCommands.commandID(cmd)} for the commands menu`)
       if (decision?.allowed) available.push(cmd)
     }
-    return available
+    return toMenu(available)
+  }
+
+  /** The menu the sender of the update needs in its chat, `null` when the default one is right */
+  private async ownMenuHere(ctx: CommandContext<OC>): Promise<BotCommand[] | null> {
+    if (ctx.chat.type === "private") {
+      const menu = await this.menuHere(ctx)
+      return sameMenu(menu, this.defaultMenu("private")) ? null : menu
+    }
+
+    const asMember = await this.menuHere(ctx, async () => false)
+    const asAdmin = await this.menuHere(ctx, async () => true)
+    const ownAsMember = sameMenu(asMember, this.defaultMenu("group")) ? null : asMember
+    const ownAsAdmin = sameMenu(asAdmin, this.defaultMenu("group_admin")) ? null : asAdmin
+    // almost everyone: the defaults are right whether they are an admin or not, no need to ask Telegram
+    if (!ownAsMember && !ownAsAdmin) return null
+    return (await this.isGroupAdminHere(ctx)()) ? ownAsAdmin : ownAsMember
+  }
+
+  /** Whether an update is worth checking the menu of its sender, see {@link CommandsMenuOptions} */
+  private mayNeedOwnMenu(ctx: OC): boolean {
+    if (!ctx.message) return false
+    return isFromPrivateChat(ctx) || ctx.hasCommand([...this.registeredTriggers])
   }
 
   private async help(ctx: CommandContext<OC>) {
@@ -648,12 +686,21 @@ export class ManagedCommands<
     return reply(formatHelpInGroup(sections))
   }
 
-  /** The menu for users who can run only the commands that anyone can run (the ones without `permissions`) */
-  private defaultMenu(chatType: "private" | "group"): BotCommand[] {
+  /**
+   * The menu for users who can run only the commands that anyone can run (the ones without `permissions`), and for
+   * group admins also the ones open to them in every group.
+   */
+  private defaultMenu(audience: "private" | "group" | "group_admin"): BotCommand[] {
+    // with an override, who Telegram shows the admins' menu to is not who counts as an admin
+    const forAdmins = audience === "group_admin" && !this.hooks.overrideGroupAdminCheck
     return toMenu(
-      this.getCommands().filter(
-        (cmd) => !cmd.permissions && (chatType === "private" ? isAllowedInPrivate(cmd) : isAllowedInGroups(cmd))
-      )
+      this.getCommands().filter((cmd) => {
+        if (audience === "private") return isAllowedInPrivate(cmd) && !cmd.permissions
+        if (!isAllowedInGroups(cmd)) return false
+        if (!cmd.permissions) return true
+        const { allowedGroupsId, excludedGroupsId } = cmd.permissions
+        return forAdmins && !allowedGroupsId && !excludedGroupsId && this.menus?.isOpenToGroupAdmins(cmd) === true
+      })
     )
   }
 
@@ -670,6 +717,7 @@ export class ManagedCommands<
     this.defaultMenus ??= Promise.allSettled([
       api.setMyCommands(this.defaultMenu("private"), { scope: { type: "all_private_chats" } }),
       api.setMyCommands(this.defaultMenu("group"), { scope: { type: "all_group_chats" } }),
+      api.setMyCommands(this.defaultMenu("group_admin"), { scope: { type: "all_chat_administrators" } }),
     ]).then((results) => {
       const errors = results.flatMap((r) => (r.status === "rejected" ? [r.reason as unknown] : []))
       if (!errors.length) return
@@ -695,7 +743,6 @@ export class ManagedCommands<
   private async updateUserMenu(ctx: OC, key: string, userId: number, chat: Chat, force: boolean): Promise<void> {
     const menus = this.menus
     if (!menus) return
-    const chatType = chat.type === "private" ? "private" : "group"
     const now = Date.now()
     const retryAt = this.userMenuRetryAt.get(key)
     if (retryAt !== undefined) {
@@ -708,14 +755,12 @@ export class ManagedCommands<
       if (!force && saved && now - saved.checkedAt < menus.refreshAfterMs) return
 
       // the update may not be a command, but only its sender and chat are looked at
-      const available = await this.commandsAvailableHere(ctx as CommandContext<OC>)
-      const menu = toMenu(available)
-      const commands = JSON.stringify(menu) === JSON.stringify(this.defaultMenu(chatType)) ? null : menu
+      const commands = await this.ownMenuHere(ctx as CommandContext<OC>)
 
       // without a saved menu, the user is assumed to have the default one
-      if (JSON.stringify(commands) !== JSON.stringify(saved?.commands ?? null)) {
+      if (!sameMenu(commands, saved?.commands ?? null)) {
         const scope: BotCommandScope =
-          chatType === "private"
+          chat.type === "private"
             ? { type: "chat", chat_id: chat.id }
             : { type: "chat_member", chat_id: chat.id, user_id: userId }
         if (commands) await ctx.api.setMyCommands(commands, { scope })

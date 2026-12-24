@@ -172,3 +172,7 @@ export function toMenu(cmds: AnyCmd[]): BotCommand[] {
     HELP_BOT_COMMAND,
   ]
 }
+
+export function sameMenu(a: BotCommand[] | null, b: BotCommand[] | null): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
+}

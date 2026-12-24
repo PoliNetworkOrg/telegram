@@ -1,6 +1,6 @@
 import { type AccessEntry, authorizeAction, DENIED, type Decision, type Permission, resolveOne } from "@/access"
 import { backendFor } from "@/backend"
-import { type Authorize, ManagedCommands } from "@/lib/managed-commands"
+import { type Authorize, type CommandsMenuOptions, ManagedCommands } from "@/lib/managed-commands"
 import type { Context } from "@/utils/types"
 
 /** How commands declare IdP permissions, and what their handlers receive. */
@@ -53,3 +53,8 @@ export const authorizeCommand: Authorize<Context, CommandAccess> = async ({ cont
     isChatAdmin: permissions.allowTelegramChatAdmins ? isGroupAdmin : undefined,
   })
 }
+
+/** Whether {@link authorizeCommand} lets any admin of a group run a command there, for the commands menu of admins. */
+export const isOpenToGroupAdmins: NonNullable<CommandsMenuOptions<CommandAccess>["isOpenToGroupAdmins"]> = ({
+  permissions,
+}) => !permissions?.requiredPermissions?.length || permissions.allowTelegramChatAdmins === true

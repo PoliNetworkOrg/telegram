@@ -244,7 +244,7 @@ describe("bot commands: access", () => {
 
   it("keeps a moderator's menu through an IdP outage", async () => {
     const user = withPermissions("moderator in an outage", [PERMISSION.moderate])
-    await tg.send(bot, user, "hello", { chat: group })
+    await tg.send(bot, user, "/search", { chat: group })
     await vi.waitFor(() => expect(tg.menuCommandsOf(user, group)).toContain("ban"))
 
     idp.offline = true
@@ -255,6 +255,41 @@ describe("bot commands: access", () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(tg.calls.slice(calls).map((c) => c.method)).not.toContain("deleteMyCommands")
     expect(tg.menuCommandsOf(user, group)).toContain("ban")
+  })
+
+  it("looks up nothing for ordinary messages in groups, and asks Telegram for admins only when it matters", async () => {
+    const ordinary = withPermissions("ordinary", [])
+    const moderator = withPermissions("writing moderator", [PERMISSION.moderate])
+    await tg.send(bot, ordinary, "hello") // sets the defaults
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    idp.resolves = 0
+    let calls = tg.calls.length
+    for (const user of [ordinary, moderator]) await tg.send(bot, user, "hello", { chat: group })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(tg.calls.slice(calls)).toEqual([])
+    expect(idp.resolves).toBe(0)
+
+    calls = tg.calls.length
+    await tg.send(bot, ordinary, "/search", { chat: group })
+    await vi.waitFor(() => expect(idp.resolves).toBe(1))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(tg.calls.slice(calls).map((c) => c.method)).not.toContain("getChatMember")
+  })
+
+  it("shows group admins without permissions what they can run, with no menu of their own", async () => {
+    const admin = withPermissions("plain admin", [])
+    tg.setAdmin(group, admin)
+    const calls = tg.calls.length
+    const help = await tg.send(bot, admin, "/help", { chat: group })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(tg.calls.slice(calls).map((c) => c.method)).not.toContain("setMyCommands")
+    expect(
+      tg
+        .menuCommandsOf(admin, group)
+        .filter((c) => c !== "help")
+        .sort()
+    ).toEqual(parseGroupHelp(help.reply).sort())
   })
 
   it("applies the group admin shortcut only to commands that allow it", async () => {

@@ -11,7 +11,7 @@ import { fmt } from "@/utils/format"
 import { ephemeral } from "@/utils/messages"
 import type { Context } from "@/utils/types"
 import { printCtxFrom } from "@/utils/users"
-import { authorizeCommand, type CommandAccess } from "./access"
+import { authorizeCommand, type CommandAccess, isOpenToGroupAdmins } from "./access"
 import { invite } from "./invite"
 import { management } from "./management"
 import { moderation } from "./moderation"
@@ -41,6 +41,7 @@ export const commands = new ManagedCommands<Context, ConversationContext, Comman
   menus: {
     storage: menuStorage,
     refreshAfterMs: 60 * 60 * 1000,
+    isOpenToGroupAdmins,
     onError: (error) => logger.warn({ error }, "[ManagedCommands] could not update the commands menu"),
   },
   plugins: [
