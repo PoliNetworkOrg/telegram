@@ -544,6 +544,31 @@ describe("campaign reputation", () => {
       expect(await reputation.completeBanAllOperation(7, claim.token)).toBe(true)
     })
 
+    it("survive a renewal that fails", async () => {
+      const claim = await reputation.claimBanAllOperation(7)
+      if (claim.status !== "claimed") throw new Error("expected BanAll claim")
+      vi.spyOn(client, "eval").mockRejectedValueOnce(new Error("Redis unavailable"))
+      await vi.advanceTimersByTimeAsync(2 * 60_000)
+
+      const other = new CampaignReputation(client, config, Date.now)
+      expect((await other.claimBanAllOperation(7)).status).toBe("busy")
+      expect(await reputation.completeBanAllOperation(7, claim.token)).toBe(true)
+    })
+
+    it("are not taken back once another operation has them", async () => {
+      const claim = await reputation.claimBanAllOperation(7)
+      if (claim.status !== "claimed") throw new Error("expected BanAll claim")
+      const redisEval = vi.spyOn(client, "eval").mockRejectedValue(new Error("Redis unavailable"))
+      await vi.advanceTimersByTimeAsync(61_000)
+      redisEval.mockRestore()
+
+      const other = new CampaignReputation(client, config, Date.now)
+      expect((await other.claimBanAllOperation(7)).status).toBe("claimed")
+      await vi.advanceTimersByTimeAsync(60_000)
+      await expect(reputation.assertBanAllOperation(7, claim.token)).rejects.toThrow("lease was lost")
+      expect((await reputation.claimBanAllOperation(7)).status).toBe("busy")
+    })
+
     it("end within a minute when the process stops", async () => {
       expect((await reputation.claimBanAllOperation(7)).status).toBe("claimed")
       vi.clearAllTimers()

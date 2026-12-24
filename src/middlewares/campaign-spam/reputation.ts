@@ -328,10 +328,8 @@ export class CampaignReputation {
                 this.stopLeaseHeartbeat(token)
               }
             })
-            .catch(() => {
-              state.lost = true
-              this.stopLeaseHeartbeat(token)
-            })
+            // The lease may still be there: the next renewal finds out.
+            .catch(() => {})
             .finally(() => {
               state.renewing = false
             })
