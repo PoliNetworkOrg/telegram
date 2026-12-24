@@ -505,6 +505,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     const reason = `Campaign spam: ${reasons.join(", ")}`
 
     await this.enforce(ctx, "campaign quarantine", reason, async (mutations) => {
+      // Another chat may have confirmed the account while this message waited for its lease.
+      if (await mutations.isDenied()) return this.deleteKeepingCopy(ctx, reason)
       const previous = await mutations.openReview(ctx.chatId)
       // The rounding is harmless here: a muted account sends nothing.
       const isSameAttempt = previous?.mutedAt !== undefined && writtenAt(ctx.msg) <= previous.mutedAt
@@ -641,9 +643,11 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     }
   }
 
-  /** Deletes a message that gets no card of its own. Its copy in the action-required topic is what moderators see. */
+  /** Preserves evidence in the action-required topic before deleting a message that gets no card of its own. */
   private async deleteKeepingCopy(ctx: MessageContext<C>, reason: string): Promise<void> {
-    await modules.get("tgLogger").preserveEvidence(ctx.msg)
+    const tgLogger = modules.get("tgLogger")
+    if ((await tgLogger.preserveEvidence(ctx.msg)) === null)
+      await tgLogger.logUnforwardedEvidence(ctx.msg, reason, getText(ctx.msg).text)
     await this.deleteMessage(ctx, reason)
   }
 

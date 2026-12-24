@@ -103,9 +103,10 @@ the text-only restriction, which does not come back when the mute ends or when t
 Joining again, even under another name, never loosens the hold of an undecided review.
 
 The guard runs one operation per account at a time, across all chats, and the next one waits for it for a few seconds. A
-message already found suspicious is deleted even if its operation fails. One written before a moderator released the
-account is only deleted, with a copy in the topic: it does not mute the account again. `Confirm BanAll` and `Release` do
-not wait: they ask to try again.
+message already found suspicious is deleted even if its operation fails. A message written before a moderator released
+the account, or waiting for the account while it was confirmed, is deleted without a new mute or review card. The bot
+forwards those messages to the action-required topic, or posts their text there if forwarding fails. `Confirm BanAll`
+and `Release` ask the moderator to try again when the account is busy.
 
 Telegram keeps one restriction per member, so the guard replaces the one in force, whoever set it, only with a stricter
 or longer one. A mute already in force stays when it ends later than the mute of the level, and instead of the text-only

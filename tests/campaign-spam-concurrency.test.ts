@@ -23,6 +23,9 @@ const mocks = vi.hoisted(() => ({
     preserveEvidence: vi.fn(
       async (message: { message_id: number }): Promise<number | null> => message.message_id + 500
     ),
+    logUnforwardedEvidence: vi.fn(
+      async (_message: { message_id: number }, _reason: string, _text: string | null) => {}
+    ),
     discardEvidence: vi.fn(async (_id: number) => {}),
     actionRequired: vi.fn(async (_card: { text: string }): Promise<number | null> => 71),
     supersedeActionRequired: vi.fn(async (_old: number, _new: number) => {}),
@@ -522,6 +525,27 @@ describe("a message waiting for a moderator's decision", () => {
     expect(cards()).toHaveLength(1)
   })
 
+  it("logs the text before deleting a message that cannot be forwarded after release", async () => {
+    mocks.tgLogger.preserveEvidence.mockResolvedValueOnce(null)
+    const deleteMessages = vi.spyOn(Moderation, "deleteMessages")
+    const release = reputation.releaseConfirmedIfCurrent(actor, 0, undefined, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      return true
+    })
+    const message = start().send(SPAM)
+    await settle([message])
+
+    await expect(release).resolves.toBe("released")
+    expect(mocks.tgLogger.logUnforwardedEvidence).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message_id: message.id }),
+      expect.stringContaining("Campaign spam"),
+      SPAM
+    )
+    expect(mocks.tgLogger.logUnforwardedEvidence).toHaveBeenCalledBefore(deleteMessages)
+    expect(deleted()).toEqual([message.id])
+    expect(cards()).toEqual([])
+  })
+
   it("does not protect what the account writes after the release", async () => {
     await reputation.clearConfirmed(actor)
     await vi.advanceTimersByTimeAsync(2000)
@@ -545,6 +569,21 @@ describe("a message waiting for a moderator's decision", () => {
 
     expect(deleted()).toEqual([message.id])
     expect(status()).toBe("kicked")
+    expect(cards()).toEqual([])
+  })
+
+  it("is deleted without a mute or a new review when another chat confirms the account", async () => {
+    const confirmation = reputation.runActorOperation(actor, async (mutations) => {
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+      await mutations.recordDeniedActor()
+    })
+    const message = start().send(SPAM, B)
+    await settle([message])
+    await confirmation
+
+    expect(deleted()).toEqual([message.id])
+    expect(copied()).toEqual([message.id])
+    expect(mutes()).toEqual([])
     expect(cards()).toEqual([])
   })
 })

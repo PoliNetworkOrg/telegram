@@ -88,6 +88,7 @@ vi.mock("@/middlewares/campaign-spam/service", async () => {
   const { EMPTY_CAMPAIGN_REPUTATION } = await import("@/middlewares/campaign-spam/classifier")
   const mutations = {
     assertOwned: async () => {},
+    isDenied: async () => false,
     openReview: mocks.openReview,
     markCurrentReview: async () => {},
     releasedAt: async () => null,
