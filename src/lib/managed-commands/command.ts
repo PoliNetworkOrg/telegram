@@ -53,11 +53,12 @@ export type PermissionCheck = { allowed: false } | { allowed: true; via: "group_
 /**
  * Extends the built-in permission check with application-defined access control.
  * - `permissions`: additional fields commands can declare in their `permissions`
- * - `authorization`: what the `authorize` option decides, passed to the command handler
+ * - `authorization`: what the `authorize` option decides, passed to the command handler. A denial is `unavailable` when
+ *   the decision could not be made (e.g. a failed lookup): commands menus are then left as they are and retried
  */
 export interface AccessControl {
   permissions: object
-  authorization: { allowed: boolean }
+  authorization: { allowed: boolean; unavailable?: boolean }
 }
 
 /** No extension: handlers receive the built-in {@link PermissionCheck}. */

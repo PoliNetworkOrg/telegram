@@ -95,7 +95,8 @@ type Responder = (payload: Record<string, unknown>) => unknown
 export class FakeTelegramError extends Error {
   constructor(
     readonly description: string,
-    readonly errorCode = 400
+    readonly errorCode = 400,
+    readonly parameters: { retry_after?: number } = {}
   ) {
     super(description)
   }
@@ -144,9 +145,17 @@ export class FakeTelegram {
       return new Response(JSON.stringify({ ok: true, result }), { headers: { "content-type": "application/json" } })
     } catch (error) {
       if (!(error instanceof FakeTelegramError)) throw error
-      return new Response(JSON.stringify({ ok: false, error_code: error.errorCode, description: error.description }), {
-        headers: { "content-type": "application/json" },
-      })
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          error_code: error.errorCode,
+          description: error.description,
+          parameters: error.parameters,
+        }),
+        {
+          headers: { "content-type": "application/json" },
+        }
+      )
     }
   }) as typeof fetch
 

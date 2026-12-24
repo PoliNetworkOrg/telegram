@@ -16,7 +16,8 @@ import { err, ok } from "neverthrow"
 import z from "zod"
 import { explicitReply, isFromPrivateChat } from "@/utils/chat"
 import { fmt } from "@/utils/format"
-import { ephemeral } from "@/utils/messages"
+import { KeyedQueue } from "@/utils/keyed-queue"
+import { ephemeral, scheduleDelete } from "@/utils/messages"
 import type { CommandsCollection } from "./collection"
 import type {
   AccessControl,
@@ -177,7 +178,8 @@ export interface CommandsMenuOptions {
   /**
    * Remembers the menu last given to each user in each chat, so that it is sent to Telegram only when it changes.
    *
-   * Keep entries for a long time (weeks): a missing entry is taken to mean the user has the default menu.
+   * A missing entry is taken to mean the user has the default menu: entries with `commands: null` may expire, the
+   * others must not, or the user would keep a menu that is never removed.
    * @default MemorySessionStorage
    */
   storage?: StorageAdapter<StoredCommandsMenu>
@@ -253,6 +255,8 @@ export class ManagedCommands<
   private defaultMenusRetryAt = 0
   /** When the menu of a user in a chat (`chat.id:from.id`) can be tried again after failing */
   private userMenuRetryAt = new Map<string, number>()
+  /** Updates the menu of a user in a chat one at a time, so that an older decision never overwrites a newer one */
+  private userMenuUpdates = new KeyedQueue()
   private groupAdminChecks = new WeakMap<object, Promise<boolean>>()
 
   /**
@@ -582,10 +586,21 @@ export class ManagedCommands<
     return sections.filter((s) => s.entries.length > 0)
   }
 
-  /** The commands the sender of the update can run in the chat of the update */
+  /**
+   * The commands the sender of the update can run in the chat of the update. Unlike `/help`, which hides what cannot
+   * be decided right now, it throws: the result is remembered, and must not turn an outage into a denial.
+   */
   private async commandsAvailableHere(ctx: CommandContext<OC>): Promise<AnyCommand<Context, TAccess>[]> {
-    const sections = await this.sections(async (cmd) => ((await this.isAvailableHere(cmd, ctx)) ? cmd : null))
-    return sections.flatMap((s) => s.entries)
+    const available: AnyCommand<Context, TAccess>[] = []
+    // one at a time, to stop at the first failure
+    for (const cmd of this.getCommands()) {
+      if (!ManagedCommands.isInScope(cmd, ctx.chat.type)) continue
+      const decision = await this.decideHere(cmd, ctx)
+      if (decision?.unavailable)
+        throw new Error(`Cannot decide on /${ManagedCommands.commandID(cmd)} for the commands menu`)
+      if (decision?.allowed) available.push(cmd)
+    }
+    return available
   }
 
   private async help(ctx: CommandContext<OC>) {
@@ -599,6 +614,16 @@ export class ManagedCommands<
 
     const reply = (text: string) => (isPrivate ? ctx.reply(text) : ephemeral(ctx, text))
     if (!isPrivate) await ctx.deleteMessage().catch(() => {})
+
+    // an anonymous admin or a channel: `ctx.from` is a placeholder, with no permissions and nobody to answer privately
+    if (!isPrivate && ctx.senderChat) {
+      const notice = fmt(
+        ({ n, code }) =>
+          n`I can't tell who you are when you write anonymously. Send ${code`/help`} in private chat with me.`
+      )
+      void scheduleDelete(ctx.reply(notice))
+      return
+    }
 
     const trigger = ctx.match.trim().split(/\s+/)[0]?.replace(/^\//, "").toLowerCase()
     if (trigger) {
@@ -642,17 +667,16 @@ export class ManagedCommands<
   /** Sets the default menus, once, retrying on a later update if it fails */
   private setDefaultMenus(api: Api): Promise<void> {
     if (!this.defaultMenus && Date.now() < this.defaultMenusRetryAt) return Promise.resolve()
-    this.defaultMenus ??= Promise.all([
+    this.defaultMenus ??= Promise.allSettled([
       api.setMyCommands(this.defaultMenu("private"), { scope: { type: "all_private_chats" } }),
       api.setMyCommands(this.defaultMenu("group"), { scope: { type: "all_group_chats" } }),
-    ]).then(
-      () => {},
-      (error: unknown) => {
-        this.defaultMenus = null
-        this.defaultMenusRetryAt = this.retryAt(error)
-        this.menus?.onError(error)
-      }
-    )
+    ]).then((results) => {
+      const errors = results.flatMap((r) => (r.status === "rejected" ? [r.reason as unknown] : []))
+      if (!errors.length) return
+      this.defaultMenus = null
+      this.defaultMenusRetryAt = Math.max(...errors.map((error) => this.retryAt(error)))
+      for (const error of errors) this.menus?.onError(error)
+    })
     return this.defaultMenus
   }
 
@@ -662,13 +686,16 @@ export class ManagedCommands<
    * @param force recompute the menu even if it was checked recently
    */
   private async syncUserMenu(ctx: OC, force = false): Promise<void> {
-    const menus = this.menus
     const { from, chat } = ctx
-    if (!menus || !from || from.is_bot || !chat) return
-    const chatType = chat.type === "private" ? "private" : chat.type === "channel" ? null : "group"
-    if (!chatType) return
-
+    if (!from || from.is_bot || !chat || chat.type === "channel") return
     const key = `${chat.id}:${from.id}`
+    await this.userMenuUpdates.run(key, () => this.updateUserMenu(ctx, key, from.id, chat, force))
+  }
+
+  private async updateUserMenu(ctx: OC, key: string, userId: number, chat: Chat, force: boolean): Promise<void> {
+    const menus = this.menus
+    if (!menus) return
+    const chatType = chat.type === "private" ? "private" : "group"
     const now = Date.now()
     const retryAt = this.userMenuRetryAt.get(key)
     if (retryAt !== undefined) {
@@ -690,7 +717,7 @@ export class ManagedCommands<
         const scope: BotCommandScope =
           chatType === "private"
             ? { type: "chat", chat_id: chat.id }
-            : { type: "chat_member", chat_id: chat.id, user_id: from.id }
+            : { type: "chat_member", chat_id: chat.id, user_id: userId }
         if (commands) await ctx.api.setMyCommands(commands, { scope })
         else await ctx.api.deleteMyCommands({ scope })
       }

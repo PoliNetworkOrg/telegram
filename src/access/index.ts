@@ -1,7 +1,7 @@
 import type { Backend } from "@/backend"
 import { logger } from "@/logger"
 import type { Permission } from "./catalog"
-import { type AccessEntry, DENIED, type Decision, idpDecision, NO_ACCESS } from "./decision"
+import { type AccessEntry, type Decision, idpDecision, NO_ACCESS, UNAVAILABLE } from "./decision"
 
 export { PERMISSION, type Permission } from "./catalog"
 export * from "./decision"
@@ -23,7 +23,7 @@ export async function resolveOne(backend: Backend, telegramId: number): Promise<
 
 /**
  * Whether a person may run a command or press a button (RFC v3 §10.2). An unavailable decision
- * denies.
+ * denies, marked as `unavailable`.
  */
 export async function authorizeAction(options: {
   check: string
@@ -44,6 +44,6 @@ export async function authorizeAction(options: {
   }).catch((error: unknown) => {
     const { check, actorId, chatId } = options
     logger.error({ error, check, actorId, chatId }, "[ACCESS] IdP decision unavailable, denied")
-    return DENIED
+    return UNAVAILABLE
   })
 }

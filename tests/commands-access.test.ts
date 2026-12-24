@@ -242,6 +242,21 @@ describe("bot commands: access", () => {
     expect(await run(user, "ban", otherGroup)).toBe("ran")
   })
 
+  it("keeps a moderator's menu through an IdP outage", async () => {
+    const user = withPermissions("moderator in an outage", [PERMISSION.moderate])
+    await tg.send(bot, user, "hello", { chat: group })
+    await vi.waitFor(() => expect(tg.menuCommandsOf(user, group)).toContain("ban"))
+
+    idp.offline = true
+    idp.resolves = 0
+    const calls = tg.calls.length
+    await tg.send(bot, user, "/help", { chat: group })
+    await vi.waitFor(() => expect(idp.resolves).toBe(1))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(tg.calls.slice(calls).map((c) => c.method)).not.toContain("deleteMyCommands")
+    expect(tg.menuCommandsOf(user, group)).toContain("ban")
+  })
+
   it("applies the group admin shortcut only to commands that allow it", async () => {
     const user = withPermissions("admin elsewhere", [])
     const context = { from: user, chat: group } as unknown as Parameters<typeof authorizeCommand>[0]["context"]

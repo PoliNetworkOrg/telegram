@@ -29,8 +29,8 @@ const adapter = new RedisFallbackAdapter<VersionedState<ConversationData>>({
 const menuStorage = new RedisFallbackAdapter<StoredCommandsMenu>({
   redis,
   prefix: "managed-commands:menus",
-  // a missing entry is taken as the default menu, keep entries long after they are refreshed
-  ttl: 60 * 60 * 24 * 30,
+  // a missing entry is taken as the default menu: a custom one must never be forgotten, or it could not be removed
+  ttl: ({ commands }) => (commands ? Number.POSITIVE_INFINITY : 60 * 60 * 24 * 30),
   logger,
 })
 

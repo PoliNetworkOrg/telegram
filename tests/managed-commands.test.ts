@@ -434,7 +434,7 @@ describe("ManagedCommands: commands menus", () => {
         if (fail) throw new Error("network down")
         return true
       })
-      await env.tg.send(bot, env.users.nobody, "hello").catch(() => {})
+      await env.tg.send(bot, env.users.nobody, "hello")
       fail = false
 
       const waiting = await env.tg.send(bot, env.users.nobody, "hello")
@@ -484,6 +484,107 @@ describe("ManagedCommands: commands menus", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe("ManagedCommands: menus under failures and concurrency", () => {
+  function moderated(isModerator: () => Promise<{ allowed: boolean; unavailable?: boolean }>, blocking = true) {
+    const tg = new FakeTelegram()
+    const onError = vi.fn()
+    const commands = new ManagedCommands<Ctx, CommandScopedContext, AccessControl>({
+      authorize: async ({ command }) => (command.permissions ? isModerator() : { allowed: true }),
+      menus: { blocking, refreshAfterMs: 60_000, onError },
+    }).createCommand({ trigger: "ban", scope: "group", permissions: {}, handler: async () => {} })
+    return { tg, onError, bot: tg.createBot<Ctx>((b) => b.use(commands)), user: tg.user("Mod"), group: tg.group("G") }
+  }
+
+  it.each([
+    ["is unavailable", async () => ({ allowed: false, unavailable: true })],
+    ["throws", () => Promise.reject(new Error("offline"))],
+  ])("keeps the menu when the decision %s, and retries", async (_, failure) => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      let decide: () => Promise<{ allowed: boolean; unavailable?: boolean }> = async () => ({ allowed: true })
+      const { tg, onError, user, group, ...env } = moderated(() => decide())
+      const bot = await env.bot
+      await tg.send(bot, user, "hello", { chat: group })
+      expect(tg.menuCommandsOf(user, group)).toEqual(["ban", "help"])
+
+      decide = failure
+      vi.setSystemTime(Date.now() + 61_000)
+      const outage = await tg.send(bot, user, "hello", { chat: group })
+      expect(outage.calls).toEqual([])
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(tg.menuCommandsOf(user, group)).toEqual(["ban", "help"])
+
+      // an actual denial, once the wait is over, removes the command
+      decide = async () => ({ allowed: false })
+      vi.setSystemTime(Date.now() + 61_000)
+      await tg.send(bot, user, "hello", { chat: group })
+      expect(tg.menuCommandsOf(user, group)).toEqual(["help"])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("never lets an older decision overwrite a newer one", async () => {
+    const decisions: ((decision: { allowed: boolean }) => void)[] = []
+    const { tg, user, group, ...env } = moderated(() => new Promise((resolve) => decisions.push(resolve)), false)
+    const bot = await env.bot
+
+    await tg.send(bot, user, "hello", { chat: group })
+    await vi.waitFor(() => expect(decisions).toHaveLength(1))
+    // access is revoked while the first refresh is still pending
+    const help = tg.send(bot, user, "/help", { chat: group })
+    await vi.waitFor(() => expect(decisions).toHaveLength(2)) // the /help reply, its refreshes wait for the first one
+    decisions[1]({ allowed: false })
+    await help
+    expect(decisions).toHaveLength(2)
+
+    decisions[0]({ allowed: true })
+    await vi.waitFor(() => expect(decisions).toHaveLength(3))
+    decisions[2]({ allowed: false })
+    await vi.waitFor(() => expect(tg.menuCommandsOf(user, group)).toEqual(["help"]))
+  })
+
+  it("sends a user's menu once when /help is what triggers it", async () => {
+    const { tg, user, group, ...env } = moderated(async () => ({ allowed: true }))
+    const help = await tg.send(await env.bot, user, "/help", { chat: group })
+    const scopes = help.called("setMyCommands").map((c) => (c.payload.scope as { type: string }).type)
+    expect(scopes.filter((s) => s === "chat_member")).toHaveLength(1)
+  })
+
+  it("waits as long as the most limited of the default menus", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      const { tg, onError, user, ...env } = moderated(async () => ({ allowed: false }))
+      tg.on("setMyCommands", (payload) => {
+        const isGroup = (payload.scope as { type: string }).type === "all_group_chats"
+        throw new FakeTelegramError("Too Many Requests", 429, isGroup ? { retry_after: 120 } : {})
+      })
+      const bot = await env.bot
+      await tg.send(bot, user, "hello")
+      expect(onError).toHaveBeenCalledTimes(2)
+
+      vi.setSystemTime(Date.now() + 61_000)
+      expect((await tg.send(bot, user, "hello")).called("setMyCommands")).toEqual([])
+      vi.setSystemTime(Date.now() + 60_000)
+      expect((await tg.send(bot, user, "hello")).called("setMyCommands")).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("answers /help publicly to anonymous admins, who cannot get ephemeral messages", async () => {
+    const { tg, group, ...env } = moderated(async () => ({ allowed: false }))
+    const anonymous: User = { id: 1087968824, is_bot: true, first_name: "Group", username: "GroupAnonymousBot" }
+    const update = tg.messageUpdate(anonymous, "/help", { chat: group })
+    Object.assign(update.message ?? {}, { sender_chat: group })
+
+    const { replies } = await tg.handle(await env.bot, update)
+    expect(replies).toHaveLength(1)
+    expect(replies[0].ephemeralTo).toBeNull()
+    expect(replies[0].text).toContain("in private chat with me")
   })
 })
 
