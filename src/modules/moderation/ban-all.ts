@@ -50,8 +50,9 @@ const connection: ConnectionOptions = {
   password: env.REDIS_PASSWORD,
 }
 
-// Commands and buttons wait for these connections. By default a call made while Redis is away takes minutes to fail,
-// holding its chat and the shutdown of the bot; the workers' connections must keep waiting instead.
+// Commands and buttons wait for these connections. By default a call made after Redis goes away takes minutes to fail,
+// holding its chat and the shutdown of the bot; the workers' connections must keep waiting instead. This option does
+// nothing until the first connection, see `BanAllQueue.assertConnected`.
 const producerConnection: ConnectionOptions = { ...connection, enableOfflineQueue: false }
 
 /**
@@ -115,6 +116,9 @@ export class BanAllQueue extends Module<ModuleShared> {
   /** Flow producer to create parent/child job batch in a single ban_all command */
   private flowProducer = new FlowProducer({ connection: producerConnection })
 
+  /** Whether the queues above and the flow producer have connected to Redis, since the bot started. */
+  private hasConnected = false
+
   constructor() {
     super()
     this.executor.on("error", (error) => logger.error({ error }, "[BanAllQueue] Executor worker error"))
@@ -122,6 +126,21 @@ export class BanAllQueue extends Module<ModuleShared> {
     this.execQueue.on("error", (error) => logger.error({ error }, "[BanAllQueue] Executor queue error"))
     this.orchestrateQueue.on("error", (error) => logger.error({ error }, "[BanAllQueue] Orchestrator queue error"))
     this.flowProducer.on("error", (error) => logger.error({ error }, "[BanAllQueue] Flow producer error"))
+    void Promise.all([
+      this.execQueue.waitUntilReady(),
+      this.orchestrateQueue.waitUntilReady(),
+      this.flowProducer.waitUntilReady(),
+    ]).then(
+      () => {
+        this.hasConnected = true
+      },
+      (error: unknown) => logger.error({ error }, "[BanAllQueue] Cannot connect to Redis")
+    )
+  }
+
+  /** Every BullMQ call waits for the first connection, for as long as it takes: fail at once instead. */
+  private assertConnected() {
+    if (!this.hasConnected) throw new Error("The BanAll queues have not connected to Redis yet")
   }
 
   private enqueueBanAll = serialize(
@@ -166,11 +185,13 @@ export class BanAllQueue extends Module<ModuleShared> {
   )
 
   public async initiateBanAll(banAll: BanAll, messageId: number, basis: AuditBasis, idempotencyKey?: string) {
+    this.assertConnected()
     return await this.enqueueBanAll(banAll, messageId, basis, idempotencyKey)
   }
 
   /** The latest operation accepted for this target, and whether it is still queued or running. */
   public async getLatestOperation(targetId: number): Promise<LatestBanAll | null> {
+    this.assertConnected()
     // In this order, an operation that completes in between is still found in the second lookup.
     const pending = await this.getPendingJob(targetId)
     const recorded = await this.latestOperations.get(targetId)
