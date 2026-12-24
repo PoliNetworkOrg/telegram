@@ -10,17 +10,26 @@ const redisUrl = process.env.AUDIT_TEST_REDIS_URL
 
 describe.skipIf(!redisUrl)("BullMQ workers while Redis answers with errors", () => {
   const url = new URL(redisUrl ?? "redis://127.0.0.1")
-  const connection = { host: url.hostname, port: Number(url.port || 6379), db: Number(url.pathname.slice(1) || 0) }
+  const connection = {
+    host: url.hostname,
+    port: Number(url.port || 6379),
+    db: Number(url.pathname.slice(1) || 0),
+    username: decodeURIComponent(url.username) || undefined,
+    password: decodeURIComponent(url.password) || undefined,
+    tls: url.protocol === "rediss:" ? {} : undefined,
+  }
   const admin = createClient({ url: redisUrl })
   const onError = vi.fn()
   let queue: Queue
   let worker: PatientWorker<unknown, number, string>
   let runs: string[]
+  let recovery: AbortController
 
   beforeEach(async () => {
     await admin.connect()
     onError.mockClear()
     runs = []
+    recovery = new AbortController()
     const name = `test-${randomUUID()}`
     queue = new Queue(name, { connection })
     const run = async ({ name }: { name: string }) => runs.push(name)
@@ -32,12 +41,15 @@ describe.skipIf(!redisUrl)("BullMQ workers while Redis answers with errors", () 
 
   afterEach(async () => {
     await admin.configSet("maxmemory", "0")
+    // A failed test may leave them running.
+    recovery.abort()
+    await worker.close()
     await queue.obliterate({ force: true })
     await queue.close()
     await admin.quit()
   })
 
-  const start = () => void runWorkerWithRecovery(worker, new AbortController().signal, onError)
+  const start = () => void runWorkerWithRecovery(worker, recovery.signal, onError)
 
   it("goes on when the errors came while it was idle, and closes", async () => {
     start()

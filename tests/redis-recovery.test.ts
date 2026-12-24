@@ -130,6 +130,7 @@ describe("Redis outage recovery", () => {
     await stopServer()
     await waitForRetry(5)
     await expect(soon(client.rPush("moderation:test", "entry"))).rejects.toThrow("The client is offline")
+    await expect(soon(client.eval("return 1"))).rejects.toThrow("The client is offline")
 
     await listen(port)
     await waitUntilReady()
