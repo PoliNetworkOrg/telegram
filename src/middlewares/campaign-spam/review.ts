@@ -7,7 +7,7 @@ import type { Moderator } from "@/modules/moderation/types"
 import type { ItemChange } from "@/modules/moderation-items"
 import { ITEM_MENU } from "@/modules/moderation-items/contract"
 import type { Context } from "@/utils/types"
-import { CAMPAIGN_REVIEW_RETENTION_SECONDS, campaignActorFromUser } from "./reputation"
+import { CAMPAIGN_REVIEW_RETENTION_SECONDS, CampaignActorOperationBusyError, campaignActorFromUser } from "./reputation"
 import { campaignTranslationUrl, resolvedCampaignReviewCard } from "./review-card"
 import { type CampaignSpamReview, openCampaignSpamReview, sealCampaignSpamReview } from "./review-payload"
 import { campaignSpamConfig } from "./runtime-config"
@@ -74,6 +74,8 @@ async function resolveReviewCard(ctx: CallbackCtx<Context>, action: string): Pro
   }
   await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
 }
+
+const ACCOUNT_BUSY = "The bot is still working on this account: try again in a few seconds"
 
 const ALREADY_DECIDED = {
   deleteData: true,
@@ -204,8 +206,9 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
               }
             })
           } catch (error) {
-            logger.error({ error, actorId: data.target.id }, "[CampaignSpam] Moderator confirmation failed")
             await campaignSpamReputation.releaseReviewOperation(data.reviewId, reviewToken).catch(() => {})
+            if (error instanceof CampaignActorOperationBusyError) return { feedback: ACCOUNT_BUSY }
+            logger.error({ error, actorId: data.target.id }, "[CampaignSpam] Moderator confirmation failed")
             return { feedback: "BanAll is temporarily unavailable" }
           }
 
@@ -287,6 +290,7 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
             await campaignSpamReputation.assertReviewOperation(data.reviewId, reviewToken)
           } catch (error) {
             await campaignSpamReputation.releaseReviewOperation(data.reviewId, reviewToken).catch(() => {})
+            if (error instanceof CampaignActorOperationBusyError) return { feedback: ACCOUNT_BUSY }
             logger.error({ error, actorId: data.target.id }, "[CampaignSpam] Failed to release campaign review")
             return { feedback: "Review state is temporarily unavailable" }
           }

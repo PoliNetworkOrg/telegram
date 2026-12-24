@@ -6,7 +6,7 @@ import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
 import { redis } from "@/redis"
 import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate, networkErrorCode } from "@/utils/bot-resilience"
-import { groupMessagesByChat, stripChatId } from "@/utils/chat"
+import { groupMessagesByChat, messageUrl, stripChatId } from "@/utils/chat"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
 import { redactBotToken } from "@/utils/redact"
 import type { ModuleShared } from "@/utils/types"
@@ -191,6 +191,28 @@ export class TgLogger extends Module<ModuleShared> {
   public async preserveEvidence(message: Message): Promise<number | null> {
     const evidenceIds = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
     return evidenceIds?.[0] ?? null
+  }
+
+  /** Saves the text and source of a message that could not be forwarded. */
+  public async logUnforwardedEvidence(message: Message, reason: string, text: string | null): Promise<void> {
+    const maxLength = 3500 // Leave room for the source and reason within Telegram's message limit.
+    const excerpt =
+      text && text.length > maxLength ? `${text.slice(0, maxLength).replace(/[\uD800-\uDBFF]$/, "")}…` : text
+    await this.log(
+      this.topics.actionRequired,
+      `Message could not be forwarded\n${reason}\nChat ${message.chat.id}, message ${message.message_id}` +
+        `${message.from ? `, sender ${message.from.id}` : ""}\n\n${excerpt || "(No message text)"}`,
+      { parse_mode: undefined }
+    )
+  }
+
+  /** Asks for a deletion by hand of a message that the bot could not delete and that gets no moderation item. */
+  public async logUndeletedMessage(message: Message, reason: string): Promise<void> {
+    await this.log(
+      this.topics.actionRequired,
+      `Message could not be deleted: if it is still there, delete it by hand\n${reason}\n${messageUrl(message)}`,
+      { parse_mode: undefined, disable_notification: false }
+    )
   }
 
   /** Removes preserved evidence that no moderation item refers to. */

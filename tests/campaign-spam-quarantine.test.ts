@@ -34,9 +34,12 @@ const { calls, moderationItems, mutations, storedMessage, tgLogger } = vi.hoiste
     },
     mutations: {
       assertOwned: vi.fn(async () => {}),
+      isDenied: vi.fn(async () => false),
       openReview: vi.fn(async (): Promise<CampaignOpenReview | null> => null),
       markCurrentReview: track("markCurrentReview", undefined),
       updateOpenReview: vi.fn(async (_chatId: number, _review: CampaignOpenReview) => {}),
+      openReviewWithoutCard: vi.fn(async () => {}),
+      releasedAt: vi.fn(async () => null),
       recordConfirmed: vi.fn(async () => {}),
       recordDeniedActor: vi.fn(async () => {}),
     },
@@ -205,15 +208,16 @@ describe("campaign quarantine", () => {
   it("keeps the level of a mute whose card cannot be delivered", async () => {
     let open: CampaignOpenReview = { cardMessageId: 60, attempts: 1, firstAttemptAt: 1000, suspicion: "medium" }
     mutations.openReview.mockImplementation(async () => open)
+    // Each message below comes after the mute of the previous one ended.
     mutations.updateOpenReview.mockImplementation(async (_chatId, review) => {
-      open = review
+      open = { ...review, mutedAt: (review.mutedAt ?? 0) - 7 * 86_400_000 }
     })
     const lastMute = () => vi.mocked(Moderation.mute).mock.calls.at(-1)?.[3]?.raw
 
     tgLogger.actionRequired.mockResolvedValueOnce(null)
     await receive({ edited_message: { text: "来收米", edit_date: nowSeconds() } })
     expect(lastMute()).toBe("2h")
-    expect(open).toEqual({ cardMessageId: 60, attempts: 2, firstAttemptAt: 1000, suspicion: "medium" })
+    expect(open).toMatchObject({ cardMessageId: 60, attempts: 2, firstAttemptAt: 1000, suspicion: "medium" })
 
     vi.mocked(campaignSpamReputation.inspectAndRecord).mockResolvedValueOnce({
       ...EMPTY_CAMPAIGN_REPUTATION,
@@ -223,11 +227,11 @@ describe("campaign quarantine", () => {
     await receive({ message: { text: "来收米" } })
     expect(lastMute()).toBe("2d")
     // The delivered card stays the current one, in Telegram and in the dashboard.
-    expect(open).toEqual({ cardMessageId: 60, attempts: 3, firstAttemptAt: 1000, suspicion: "high" })
+    expect(open).toMatchObject({ cardMessageId: 60, attempts: 3, firstAttemptAt: 1000, suspicion: "high" })
     expect(mutations.markCurrentReview).not.toHaveBeenCalled()
     expect(moderationItems.open).not.toHaveBeenCalled()
 
-    // A milder message, sent together with the previous one or after its mute, does not shorten the mute.
+    // A milder message does not shorten the mute.
     await receive({ message: { text: "来收米" } })
     expect(lastMute()).toBe("2d")
     expect(lastCard()).toContain("High suspicion")

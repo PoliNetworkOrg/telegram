@@ -156,6 +156,7 @@ async function rejoin(
   })
   const mutations = {
     assertOwned: vi.fn(async () => {}),
+    isDenied: async () => false,
     openReview: vi.fn(async () => previous),
     hasCurrentReview: vi.fn(async () => hasCurrentReview),
     markCurrentReview: vi.fn(async () => {}),
@@ -192,7 +193,11 @@ describe("always-active campaign join gate", () => {
   it("approves ordinary joins with the permissions of the group and marks their first post for checking", async () => {
     const ctx = joinContext()
     vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
-      operation({ assertOwned: vi.fn(async () => {}), hasCurrentReview: async () => false } as never)
+      operation({
+        assertOwned: vi.fn(async () => {}),
+        isDenied: async () => false,
+        hasCurrentReview: async () => false,
+      } as never)
     )
     await new CampaignSpamGuard().middleware()(ctx, async () => {})
     expect(ctx.api.approveChatJoinRequest).toHaveBeenCalledWith(chat.id, user.id)
@@ -220,6 +225,7 @@ describe("always-active campaign join gate", () => {
     vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
       operation({
         assertOwned: vi.fn(async () => {}),
+        isDenied: async () => false,
         hasCurrentReview: async () => false,
         openReview: async () => null,
         markCurrentReview,
@@ -259,6 +265,7 @@ describe("always-active campaign join gate", () => {
     vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
       operation({
         assertOwned: vi.fn(async () => {}),
+        isDenied: async () => false,
         hasCurrentReview: async () => true,
         openReview,
         markCurrentReview,
@@ -414,7 +421,7 @@ describe("always-active campaign join gate", () => {
       if (readFails) vi.mocked(ctx.api.getChatMember).mockRejectedValue(new Error("Telegram unavailable"))
       vi.mocked(campaignSpamReputation.pendingState).mockResolvedValue(state)
       vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
-        operation({ assertOwned: vi.fn(async () => {}) } as never)
+        operation({ assertOwned: vi.fn(async () => {}), isDenied: async () => false } as never)
       )
       await new CampaignSpamGuard().middleware()(ctx, async () => {})
       return ctx
@@ -487,6 +494,7 @@ describe("always-active campaign join gate", () => {
     vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
       operation({
         assertOwned: vi.fn(async () => {}),
+        isDenied: async () => false,
         hasCurrentReview: async () => false,
         openReview: vi.fn(async () => null),
       } as never)
@@ -508,7 +516,7 @@ describe("always-active campaign join gate", () => {
     const ctx = memberContext(true)
     vi.mocked(campaignSpamReputation.pendingState).mockResolvedValue(state)
     vi.mocked(campaignSpamReputation.runActorOperation).mockImplementation(async (_actor, operation) =>
-      operation({ assertOwned: vi.fn(async () => {}) } as never)
+      operation({ assertOwned: vi.fn(async () => {}), isDenied: async () => false } as never)
     )
     await new CampaignSpamGuard().middleware()(ctx, async () => {})
     await vi.waitFor(() => expect(campaignSpamReputation.runActorOperation).toHaveBeenCalledOnce())

@@ -87,3 +87,8 @@ export function explicitReply(msg: Message): Message["reply_to_message"] {
   const repliedTo = msg.reply_to_message
   return repliedTo?.forum_topic_created ? undefined : repliedTo
 }
+
+/** The link to a message of a supergroup, which only its members can open. */
+export function messageUrl(message: Pick<Message, "chat" | "message_id">): string {
+  return `https://t.me/c/${stripChatId(message.chat.id)}/${message.message_id}`
+}
