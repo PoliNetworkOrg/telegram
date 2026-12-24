@@ -35,6 +35,8 @@ export type CampaignReviewEvidence = {
   attempts?: number
   firstAttemptAt?: number
   mutedUntil?: Date
+  /** A mute found when the account joined, which stays instead of the usual text-only limit. */
+  alreadyMuted?: boolean
   joinedAt?: number | null
   /** How far the same text spread in the last few hours. */
   distinctAuthors?: number
@@ -204,9 +206,13 @@ function formatMessage(message: NonNullable<CampaignReviewEvidence["message"]>):
 }
 
 function formatStatus(
-  { message, mutedUntil, attempts }: CampaignReviewEvidence,
+  { message, mutedUntil, alreadyMuted, attempts }: CampaignReviewEvidence,
   suspicion: CampaignSuspicion
 ): FormattedString[] {
+  if (!message && suspicion === "low" && alreadyMuted)
+    return [
+      fmt`🔒 ${bold("Now:")} it was already muted${mutedUntil ? ` until ${fmtDate(mutedUntil)}` : ""}, and that mute stays. Any message it sends afterwards is checked until you decide. You are judging the profile alone.`,
+    ]
   if (!message && suspicion === "low")
     return [
       fmt`👀 ${bold("Now:")} it can write text only, and every message is checked. This lasts until you decide or it sends something suspicious: then a temporary mute takes over and a new card replaces this one. It has not written anything yet, so you are judging the profile alone.`,
@@ -219,7 +225,7 @@ function formatStatus(
     return [
       fmt`🔒 ${bold("Now:")} it can read but not write until you decide. It has not written anything yet, so you are judging the profile alone.`,
     ]
-  const mute = `the account is muted${mutedUntil ? ` until ${fmtDate(mutedUntil)}` : ""}`
+  const mute = `the account is muted${mutedUntil ? ` until ${fmtDate(mutedUntil)}` : " until you decide"}`
   if (!message.undeletedUrl) return [fmt`🔒 ${bold("Now:")} the message is deleted and ${mute}.`]
   return [
     fmt`🔒 ${bold("Now:")} ${mute}.`,

@@ -472,6 +472,8 @@ describe("campaign reputation", () => {
     await reputation.runActorOperation(actor, async (mutations) => {
       await mutations.markCurrentReview(-1001, "review-1", join)
       expect(await mutations.openReview(-1001)).toEqual(join)
+      expect(await mutations.hasCurrentReview(-1001)).toBe(true)
+      expect(await mutations.hasCurrentReview(-1002)).toBe(false)
     })
 
     now += (CAMPAIGN_REVIEW_RETENTION_SECONDS - 60) * 1000
@@ -543,7 +545,7 @@ describe("campaign reputation", () => {
     now += 86_401_000
 
     expect((await reputation.inspectAndRecord(signals, 7, -1001)).freshUser).toBe(false)
-    expect(await reputation.pendingState(-1001, 7)).toBe("first_post")
+    expect(await reputation.pendingState(-1001, 7)).toBe("unrestricted")
 
     now += 518_400_000
     expect(await reputation.pendingState(-1001, 7)).toBeNull()
@@ -832,7 +834,7 @@ describe("campaign reputation", () => {
   })
 
   it("tracks first-post restrictions", async () => {
-    await reputation.markPending(-1001, 7)
+    await reputation.markPending(-1001, 7, "first_post")
     expect(await reputation.pendingState(-1001, 7)).toBe("first_post")
     await reputation.markPending(-1001, 7, "review")
     expect(await reputation.pendingState(-1001, 7)).toBe("review")
@@ -847,6 +849,7 @@ describe("campaign reputation", () => {
     expect(shouldAutoReleasePendingMember("review", true)).toBe(false)
     expect(shouldAutoReleasePendingMember("supervised", true)).toBe(false)
     expect(shouldAutoReleasePendingMember("first_post", true)).toBe(true)
+    expect(shouldAutoReleasePendingMember("unrestricted", true)).toBe(true)
     expect(shouldAutoReleasePendingMember("first_post", false)).toBe(false)
   })
 

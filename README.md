@@ -100,6 +100,11 @@ account sends a suspicious message, it rises to the level of that message: the m
 which does not come back when the mute ends or when the account leaves and joins again. Joining again, even under another
 name, never loosens the hold of an undecided review.
 
+Telegram keeps one restriction per member, so the guard replaces the one in force, whoever set it, only with a stricter
+or longer one: a mute already in force stays when it ends later than the mute of the level, and instead of the text-only
+limit of a Low account. It lifts only a hold it recognizes as its own. If it cannot read the restriction in force,
+it neither holds nor lifts anything, but still mutes the author of a suspicious message. `Release`, `/unmute` and a change made in Telegram by an administrator always apply.
+
 Confirming trains the signature, account, and display-name reputation. A signature is learned only from a campaign-shaped
 message with at least six Han characters: signatures ignore the value of numbers, so learning `每天100` would also mute
 whoever writes `每天5`. Releasing removes learned reputation and restores permissions.
@@ -113,13 +118,14 @@ starts a fresh learned-reputation fingerprint space; BanAll audit history still 
 The bot needs `can_invite_users` and `can_restrict_members` in every managed
 group. Ordinary requested and direct joins keep the permissions of the group. For up to
 seven days the bot remembers that they have not written yet, so waiting beyond the freshness window does not bypass the
-stricter check on the first message. The gate declines exact campaign user IDs and exact
+stricter check on the first message. That message ends the check, and lifts only the text-only hold that older versions
+gave to every new member. The gate declines exact campaign user IDs and exact
 display-name fingerprints repeated by three confirmed campaign accounts. A no-username profile containing several
 campaign markers stays read-only for moderator review; a partial exact match may write text only, as long as it sends nothing suspicious. One benign post and
 the ordinary timeout cannot clear either review hold. Names that many people share, such as `A`, `gg`, or a single first name, never
 count as a match. Review permissions, callback data, pending state, and replay protection share a
-bounded 365-day lifecycle. If the review item cannot be delivered and no earlier one is undecided, the restriction is
-lifted and the account follows the ordinary first-post path. Profile metadata alone never triggers an automatic decline.
+bounded 365-day lifecycle. If the review item cannot be delivered and no earlier one is undecided, the hold is
+undone, putting back what it replaced, and the account follows the ordinary first-post path. Profile metadata alone never triggers an automatic decline.
 
 Console logs use the `[CampaignSpam]` prefix through the existing Pino logger. They report startup, suspicious and
 first-post classifications with reasons and cross-chat counts, join decisions and restrictions, passed first-post checks,

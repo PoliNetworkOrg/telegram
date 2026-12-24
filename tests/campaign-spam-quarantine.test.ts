@@ -78,6 +78,16 @@ const bot = { id: 7, is_bot: true as const, first_name: "Bot", username: "test_b
   typeof GrammyContext
 >[2]
 
+/** What Telegram says about the account when its message is quarantined. */
+let member: () => Promise<object>
+const mutedUntil = (until_date: number) => async () => ({
+  status: "restricted",
+  is_member: true,
+  user,
+  until_date,
+  can_send_messages: false,
+})
+
 async function receive(update: { message: object } | { edited_message: object }) {
   const base = { message_id: 5, date: nowSeconds(), chat, from: user }
   const filled = Object.fromEntries(Object.entries(update).map(([kind, message]) => [kind, { ...base, ...message }]))
@@ -92,6 +102,7 @@ async function receive(update: { message: object } | { edited_message: object })
   vi.spyOn(ctx, "getAuthor").mockResolvedValue({ status: "member", user } as never)
   vi.spyOn(ctx.api, "getChat").mockResolvedValue({ invite_link: "https://t.me/+invite" } as never)
   vi.spyOn(ctx.api, "restrictChatMember").mockResolvedValue(true)
+  vi.spyOn(ctx.api, "getChatMember").mockImplementation(async () => (await member()) as never)
   await new CampaignSpamGuard().middleware()(ctx, async () => {})
 }
 
@@ -104,6 +115,7 @@ function lastCard(): string {
 beforeEach(() => {
   vi.clearAllMocks()
   calls.length = 0
+  member = async () => ({ status: "member", user })
   mutations.openReview.mockResolvedValue(null)
   storedMessage.mockResolvedValue(null)
   vi.mocked(campaignSpamReputation.inspectAndRecord).mockResolvedValue(EMPTY_CAMPAIGN_REPUTATION)
@@ -176,6 +188,43 @@ describe("campaign quarantine", () => {
     await receive({ message: { text: "来收米" } })
     expect(lastMute()).toBe("2d")
     expect(lastCard()).toContain("High suspicion")
+  })
+
+  it("keeps a restriction already in force that lasts longer than the mute", async () => {
+    const lastMute = () => vi.mocked(Moderation.mute).mock.calls.at(-1)?.[3]
+    const inOneYear = nowSeconds() + 364 * 86_400
+
+    member = mutedUntil(inOneYear)
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()?.timestamp_s).toBe(inOneYear)
+    expect(moderationItems.open.mock.calls[0]?.[0].review?.mutedUntil).toEqual(new Date(inOneYear * 1000))
+
+    member = mutedUntil(0)
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()).toBeNull()
+    expect(lastCard()).toContain("the account is muted until you decide")
+
+    member = mutedUntil(nowSeconds() + 60)
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()?.raw).toBe("15m")
+
+    // Being able to write text is no mute: the level decides, as for any other account.
+    member = async () => ({ ...(await mutedUntil(inOneYear)()), can_send_messages: true })
+    await receive({ message: { text: "来收米" } })
+    expect(lastMute()?.raw).toBe("15m")
+  })
+
+  it.each([
+    { state: "review" as const, days: 365 },
+    { state: "supervised" as const, days: 0 },
+  ])("falls back to the stored $state when the restriction cannot be read", async ({ state, days }) => {
+    member = async () => {
+      throw new Error("Telegram unavailable")
+    }
+    vi.mocked(campaignSpamReputation.pendingState).mockResolvedValue(state)
+    await receive({ message: { text: "来收米" } })
+    const mute = vi.mocked(Moderation.mute).mock.calls[0]?.[3]
+    expect(Math.round((mute?.secondsFromNow ?? 0) / 86_400)).toBe(days)
   })
 
   it("keeps the previous card decidable when the new one cannot be delivered", async () => {

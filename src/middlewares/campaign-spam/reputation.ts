@@ -169,11 +169,13 @@ export type CampaignOpenReview = {
 
 export type CampaignReleaseResult = "released" | "stale" | "not_released"
 /**
- * `first_post` restricts nothing: it marks members whose first message is still to be checked. `review` is read-only
+ * `unrestricted` and `first_post` mark members whose first message is still to be checked. The guard does not restrict
+ * the first; the second comes from older versions, which held them text-only. Those versions read any marker they do not
+ * know as `first_post`. `review` is read-only
  * and `supervised` text-only until the first suspicious message, whose mute takes over; both states last until a
  * moderator decides.
  */
-export type CampaignPendingState = "first_post" | "review" | "supervised"
+export type CampaignPendingState = "unrestricted" | "first_post" | "review" | "supervised"
 
 function serializeOpenReview({ cardMessageId, attempts, firstAttemptAt, suspicion }: CampaignOpenReview): string {
   return [cardMessageId, attempts, firstAttemptAt, suspicion ?? ""].join(":")
@@ -188,7 +190,7 @@ export class CampaignActorOperationBusyError extends Error {
 
 /** Allows automatic release only for an ordinary admission's first new message. */
 export function shouldAutoReleasePendingMember(state: CampaignPendingState | null, isNewMessage: boolean): boolean {
-  return state === "first_post" && isNewMessage
+  return (state === "unrestricted" || state === "first_post") && isNewMessage
 }
 
 export type CampaignActor = {
@@ -213,6 +215,8 @@ export type CampaignConfirmationSignals = Pick<CampaignMessageSignals, "signatur
 export type CampaignActorMutations = {
   assertOwned(): Promise<void>
   clearCurrentReview(chatId: number, reviewId: string): Promise<void>
+  /** Whether some card can still be decided, including those of versions that stored no open review. */
+  hasCurrentReview(chatId: number): Promise<boolean>
   isCurrentReview(chatId: number, reviewId: string): Promise<boolean>
   /** Updates what the undecided review groups, leaving its card and its lifetime as they are. */
   updateOpenReview(chatId: number, openReview: CampaignOpenReview): Promise<void>
@@ -605,6 +609,10 @@ export class CampaignReputation {
           await assertOwned()
           await this.clearCurrentReviewUnlocked(chatId, actor.id, reviewId)
         },
+        hasCurrentReview: async (chatId) => {
+          await assertOwned()
+          return (await this.client.exists(this.currentReviewKey(chatId, actor.id))) > 0
+        },
         isCurrentReview: async (chatId, reviewId) => {
           await assertOwned()
           return this.isCurrentReviewUnlocked(chatId, actor.id, reviewId)
@@ -903,9 +911,12 @@ export class CampaignReputation {
   }
 
   /** Marks a new member for either automatic first-post release or manual review. */
-  async markPending(chatId: number, actorId: number, state: CampaignPendingState = "first_post"): Promise<void> {
+  async markPending(chatId: number, actorId: number, state: CampaignPendingState = "unrestricted"): Promise<void> {
     await this.client.set(this.pendingKey(chatId, actorId), state, {
-      EX: state === "first_post" ? this.config.pendingMemberSeconds : CAMPAIGN_REVIEW_RETENTION_SECONDS,
+      EX:
+        state === "review" || state === "supervised"
+          ? CAMPAIGN_REVIEW_RETENTION_SECONDS
+          : this.config.pendingMemberSeconds,
     })
   }
 
@@ -913,7 +924,7 @@ export class CampaignReputation {
   async pendingState(chatId: number, actorId: number): Promise<CampaignPendingState | null> {
     const state = await this.client.get(this.pendingKey(chatId, actorId))
     if (state === null) return null
-    return state === "review" || state === "supervised" ? state : "first_post"
+    return state === "review" || state === "supervised" || state === "unrestricted" ? state : "first_post"
   }
 
   /** Clears the pending state after release or a failed admission. */
