@@ -14,6 +14,8 @@ import {
 export type CampaignSpamConfig = {
   fingerprintSecret: CampaignFingerprintSecret
   quarantineDuration: string
+  /** Applied when an account offends again while its previous review is still undecided. */
+  repeatQuarantineDuration: string
   burstWindowSeconds: number
   burstAuthorThreshold: number
   burstChatThreshold: number
@@ -87,8 +89,10 @@ export function createCampaignSpamConfig(input: CampaignSpamConfigInput): Campai
       throw new TypeError(`${name} must be a safe integer of at least ${minimums[name]}`)
     }
   }
-  if (!isTemporaryTelegramRestrictionDuration(input.quarantineDuration)) {
-    throw new TypeError("quarantineDuration must be at least 30 seconds and less than 366 days")
+  for (const name of ["quarantineDuration", "repeatQuarantineDuration"] as const) {
+    if (!isTemporaryTelegramRestrictionDuration(input[name])) {
+      throw new TypeError(`${name} must be at least 30 seconds and less than 366 days`)
+    }
   }
   if (input.pendingMemberSeconds > TELEGRAM_MAX_TEMPORARY_RESTRICTION_SECONDS) {
     throw new TypeError("pendingMemberSeconds must be less than 366 days")
@@ -109,6 +113,7 @@ export function createCampaignSpamConfig(input: CampaignSpamConfigInput): Campai
   return {
     fingerprintSecret,
     quarantineDuration: input.quarantineDuration,
+    repeatQuarantineDuration: input.repeatQuarantineDuration,
     burstWindowSeconds: input.burstWindowSeconds,
     burstAuthorThreshold: input.burstAuthorThreshold,
     burstChatThreshold: input.burstChatThreshold,

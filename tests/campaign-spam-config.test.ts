@@ -6,6 +6,7 @@ import { CAMPAIGN_TEST_SECRET, campaignTestFingerprint } from "./fixtures/campai
 const baseInput: CampaignSpamConfigInput = {
   fingerprintSecret: CAMPAIGN_TEST_SECRET,
   quarantineDuration: "10m",
+  repeatQuarantineDuration: "1d",
   burstWindowSeconds: 600,
   burstAuthorThreshold: 3,
   burstChatThreshold: 2,

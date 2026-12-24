@@ -41,6 +41,15 @@ export function after(time_ms: number): <T>(value: T) => Promise<T> {
   }
 }
 
+/** Rejects if `promise` has not settled after `ms`; the underlying work is not cancelled. */
+export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out after ${ms} ms`)), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
 /**
  * A utility class that implements PromiseLike<T> and allows manual resolution of the promise.
  * This is useful when you need to await a value that will be provided later, outside of the

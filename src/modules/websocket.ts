@@ -1,7 +1,7 @@
 import { type TelegramSocket, WS_PATH } from "@polinetwork/backend"
 import * as parser from "@socket.io/devalue-parser"
 import type { User } from "grammy/types"
-import { io } from "socket.io-client"
+import { io, type Socket } from "socket.io-client"
 import { serviceTokens } from "@/backend"
 import { env } from "@/env"
 import { Module } from "@/lib/modules"
@@ -9,6 +9,9 @@ import { logger } from "@/logger"
 import { MessageUserStorage } from "@/middlewares/message-user-storage"
 import { duration } from "@/utils/duration"
 import type { ModuleShared } from "@/utils/types"
+import { changeMember } from "./moderation/member-status"
+import type { ModerationItems } from "./moderation-items"
+import type { PressAnswer, PressRequest } from "./moderation-items/contract"
 import { IdempotentPosts, postRegulation } from "./post-regulation"
 import type { TgLogger } from "./tg-logger"
 import type { GrantActor } from "./tg-logger/types"
@@ -26,6 +29,11 @@ async function grantActor({ actor }: { actor: SocketActor }): Promise<GrantActor
   const stored: User | null = telegramId ? await MessageUserStorage.getInstance().getStoredUser(telegramId) : null
   return stored ?? { displayName: actor.displayName, telegramId }
 }
+
+/** Not in the published `TelegramSocket` yet, see `moderation-items/contract.ts`. */
+type ModerationSocket = Socket<{
+  pressModerationButton: (request: PressRequest, cb: (answer: PressAnswer) => void) => void
+}>
 
 type SocketError = {
   name: string
@@ -52,7 +60,7 @@ type SocketError = {
  *
  * @param bot - The telegram bot instance
  */
-export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger }> {
+export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger; moderationItems: ModerationItems }> {
   private io: TelegramSocket
   private lastErrorCode: string | null = null
   private tokenAuth = new SocketTokenAuth(serviceTokens, { logger })
@@ -93,10 +101,11 @@ export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger }
     })
 
     this.io.on("ban", async ({ chatId, userId, durationInSeconds }, cb) => {
-      const error = await this.shared.api
-        .banChatMember(chatId, userId, {
-          until_date: durationInSeconds ? duration.zod.parse(`${durationInSeconds}s`).timestamp_s : undefined,
+      const error = await changeMember(chatId, userId, () =>
+        this.shared.api.banChatMember(chatId, userId, {
+          until_date: durationInSeconds ? duration.fromSeconds(durationInSeconds).timestamp_s : undefined,
         })
+      )
         .then(() => null)
         .catch((e) => JSON.stringify(e))
 
@@ -184,6 +193,17 @@ export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger }
       if (error === null) logger.info({ chatId: data.chatId, messageIds }, "[WS] regulation posted")
       else logger.error({ error, messageIds }, "[WS] cannot post the regulation")
       cb(error, { messageIds })
+    })
+
+    const moderationSocket = this.io as unknown as ModerationSocket
+    moderationSocket.on("pressModerationButton", async (request, cb) => {
+      const answer = await this.getModule("moderationItems")
+        .press(request)
+        .catch((error: unknown): PressAnswer => {
+          logger.error({ err: error, itemId: request.itemId }, "[WS] cannot read the card of a button pressed")
+          return { status: "unavailable", message: null, item: null }
+        })
+      cb(answer)
     })
   }
 
