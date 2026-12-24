@@ -1,5 +1,5 @@
 import { Point } from "@influxdata/influxdb-client"
-import { Api, Context as GrammyContext, HttpError } from "grammy"
+import { Api, Context as GrammyContext, GrammyError, HttpError } from "grammy"
 import type { Chat, ChatPermissions, Message, Update, User } from "grammy/types"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { CampaignOpenReview, CampaignPendingState } from "@/middlewares/campaign-spam/reputation"
@@ -196,6 +196,9 @@ const expectMutedFor = (seconds: number, status = inForce()) => {
 const unreadable = async () => {
   throw new HttpError("failed", new Error("network"))
 }
+const refused = async () => {
+  throw new GrammyError("failed", { ok: false, error_code: 400, description: "Bad Request" }, "getChatMember", {})
+}
 const read = async (chatId: number) => telegram.statuses.get(chatId) ?? { status: "member" }
 
 beforeEach(() => {
@@ -241,15 +244,17 @@ describe.each(AUTOMATIC_MUTES)("automatic mute: $name", ({ name, seconds, send }
   })
 
   it.each([
-    { inForceNow: "nothing", status: (): Status => ({ status: "member" }) },
-    { inForceNow: "a longer mute", status: () => muted(now() + 7 * DAY) },
-    { inForceNow: "a ban", status: (): Status => ({ status: "kicked", until_date: 0 }) },
+    { inForceNow: "nothing", status: (): Status => ({ status: "member" }), fail: unreadable },
+    { inForceNow: "a longer mute", status: () => muted(now() + 7 * DAY), fail: unreadable },
+    { inForceNow: "a longer mute, Telegram refuses", status: () => muted(now() + 7 * DAY), fail: refused },
+    { inForceNow: "a ban", status: (): Status => ({ status: "kicked", until_date: 0 }), fail: unreadable },
   ])("changes nothing when the restriction cannot be read, and still deletes the message ($inForceNow)", async ({
     status,
+    fail,
   }) => {
     const before = status()
     telegram.statuses.set(chat.id, before)
-    telegram.getChatMember.mockImplementation(async (chatId) => (chatId === chat.id ? unreadable() : read(chatId)))
+    telegram.getChatMember.mockImplementation(async (chatId) => (chatId === chat.id ? fail() : read(chatId)))
     // The campaign guard checks nothing when it cannot tell who the author is.
     if (name === "campaign spam") telegram.getChatMember.mockImplementationOnce(read)
     await send()
@@ -258,7 +263,7 @@ describe.each(AUTOMATIC_MUTES)("automatic mute: $name", ({ name, seconds, send }
     expect(deleted()).toBe(seconds === 5 * MINUTE ? 2 : 1)
     expect(mocks.record).not.toHaveBeenCalled()
     expect(logger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ error: expect.any(HttpError), chatId: chat.id }),
+      expect.objectContaining({ error: expect.any(Error), chatId: chat.id }),
       expect.stringMatching(/mute not applied|cannot restrict/)
     )
     for (const [, notice] of mocks.ephemeral.mock.calls) expect(String(notice)).not.toMatch(/already muted|try again/i)
