@@ -33,7 +33,7 @@ export type ModerationAction = {
       duration?: Duration
       reason?: string
       /** Only for automatic mutes. */
-      replacesLimit?: AutomaticMuteOptions["replacesLimit"]
+      isOwnHold?: AutomaticMuteOptions["isOwnHold"]
     }
   | {
       action: "KICK"
@@ -61,6 +61,8 @@ export type ModerationOutcome = {
 export type ModerationSuccess = ModerationOutcome & {
   /** Where an automatic mute was not applied, because what was in force stays. */
   kept: KeptRestriction[]
+  /** How long the action lasts, which for an automatic mute can be longer than asked; undefined if it never ends. */
+  duration?: Duration
 }
 
 export type DeleteMessagesError = "DELETE_ERROR" | "NOT_FOUND" | "TOO_OLD"
