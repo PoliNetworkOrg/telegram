@@ -53,11 +53,12 @@ export type PermissionCheck = { allowed: false } | { allowed: true; via: "group_
 /**
  * Extends the built-in permission check with application-defined access control.
  * - `permissions`: additional fields commands can declare in their `permissions`
- * - `authorization`: what the `authorize` option decides, passed to the command handler
+ * - `authorization`: what the `authorize` option decides, passed to the command handler. A denial is `unavailable` when
+ *   the decision could not be made (e.g. a failed lookup): commands menus are then left as they are and retried
  */
 export interface AccessControl {
   permissions: object
-  authorization: { allowed: boolean }
+  authorization: { allowed: boolean; unavailable?: boolean }
 }
 
 /** No extension: handlers receive the built-in {@link PermissionCheck}. */
@@ -220,7 +221,21 @@ export function isAllowedInGroups<
 }
 
 /**
- * Type guard to check if a command is allowed in private chats.
+ * Type guard to check if a command is allowed in private chats (scope "private" or "both").
+ * @param cmd The command to check
+ * @returns A boolean indicating if the command is allowed in private chats.
+ */
+export function isAllowedInPrivate<
+  A extends CommandArgs,
+  R extends CommandReplyTo,
+  C extends Context = Context,
+  TAccess extends AccessControl = DefaultAccessControl,
+>(cmd: Command<A, R, CommandScope, C, TAccess>): cmd is Command<A, R, "private" | "both", C, TAccess> {
+  return cmd.scope !== "group"
+}
+
+/**
+ * Type guard to check if a command is allowed only in private chats.
  * @param cmd The command to check
  * @returns A boolean indicating if the command is allowed in private chats.
  *
@@ -244,4 +259,11 @@ export function isAllowedInPrivateOnly<
   TAccess extends AccessControl = DefaultAccessControl,
 >(cmd: Command<A, R, CommandScope, C, TAccess>): cmd is Command<A, R, "private", C, TAccess> {
   return cmd.scope === "private"
+}
+
+/**
+ * All the triggers of a command, including its aliases
+ */
+export function commandTriggers<TAccess extends AccessControl>(cmd: AnyCommand<Context, TAccess>): string[] {
+  return Array.isArray(cmd.trigger) ? [...cmd.trigger] : [cmd.trigger]
 }

@@ -32,6 +32,8 @@ interface RedisFallbackAdapterOptions<T, M extends RedisModules, F extends Redis
   zType?: ZodType<T>
   /** Optional custom logger, compatible with defaults to console */
   logger?: Logger
+  /** Fail reads during an outage when a missing value would have a different meaning. */
+  requireRedisForRead?: boolean
 }
 
 /** A value to store until `expiresAt`, in ms, or a deletion: a change that expired from the start. */
@@ -159,8 +161,10 @@ export class RedisFallbackAdapter<
   }
 
   async read(key: string): Promise<T | undefined> {
+    const ready = this.ready()
+    if (!ready && this.options.requireRedisForRead) throw new Error(`Redis storage ${this.prefix} is unavailable`)
     let json = this.readPending(key)
-    if (json === undefined && this.ready()) json = await this.redisClient.get(this.getKey(key))
+    if (json === undefined && ready) json = await this.redisClient.get(this.getKey(key))
     return json ? this.parse(json) : undefined
   }
 
