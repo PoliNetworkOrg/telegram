@@ -218,6 +218,8 @@ export interface CommandsMenuOptions<TAccess extends AccessControl = DefaultAcce
 
 /** At most this many users are waiting to retry their menu, the ones that failed first are let go early */
 const MAX_MENU_RETRY_WAITS = 10_000
+/** When a menu update that failed can be tried again: `at`, or already at `allowedAt` if the user asks for it */
+type MenuRetry = { at: number; allowedAt: number }
 /** A storage that never answers must not hold back the later menu updates of the same user */
 const MENU_STORAGE_TIMEOUT_MS = 2_000
 
@@ -268,7 +270,7 @@ export class ManagedCommands<
   /** When the default menus can be tried again after failing */
   private defaultMenusRetryAt = 0
   /** When the menu of a user in a chat (`chat.id:from.id`) can be tried again after failing */
-  private userMenuRetryAt = new Map<string, number>()
+  private userMenuRetryAt = new Map<string, MenuRetry>()
   /** Updates the menu of a user in a chat one at a time, so that an older decision never overwrites a newer one */
   private userMenuUpdates = new KeyedQueue()
   private groupAdminChecks = new WeakMap<object, Promise<boolean>>()
@@ -679,7 +681,7 @@ export class ManagedCommands<
       }
       if (cmd.scope === "private") {
         const decision = await this.authorizeWith(cmd, ctx, async () => false).catch(() => null)
-        return reply(decision?.allowed ? "Use this command in a private chat with me." : notFound)
+        return reply(decision?.allowed ? fmt(({ n }) => n`Use this command in a private chat with me.`) : notFound)
       }
       return reply((await this.isAvailableHere(cmd, ctx)) ? formatUsageInGroup(cmd) : notFound)
     }
@@ -713,11 +715,11 @@ export class ManagedCommands<
     )
   }
 
-  /** When a menu update that failed with `error` can be tried again */
-  private retryAt(error: unknown): number {
-    const wait = this.menus?.retryAfterMs ?? 0
+  /** When a menu update that failed with `error` can be tried again. Telegram's own wait always holds. */
+  private retryAfter(error: unknown): MenuRetry {
+    const now = Date.now()
     const asked = error instanceof GrammyError ? (error.parameters.retry_after ?? 0) * 1000 : 0
-    return Date.now() + Math.max(wait, asked)
+    return { at: now + Math.max(this.menus?.retryAfterMs ?? 0, asked), allowedAt: now + asked }
   }
 
   /** Sets the default menus, once, retrying on a later update if it fails */
@@ -731,7 +733,7 @@ export class ManagedCommands<
       const errors = results.flatMap((r) => (r.status === "rejected" ? [r.reason as unknown] : []))
       if (!errors.length) return
       this.defaultMenus = null
-      this.defaultMenusRetryAt = Math.max(...errors.map((error) => this.retryAt(error)))
+      this.defaultMenusRetryAt = Math.max(...errors.map((error) => this.retryAfter(error).at))
       for (const error of errors) this.menus?.onError(error)
     })
     return this.defaultMenus
@@ -740,8 +742,8 @@ export class ManagedCommands<
   /**
    * Gives the sender of the update their own menu in its chat, if their commands differ from the default.
    * Never throws.
-   * @param force recompute the menu even if it was checked recently, and send it to Telegram even if the saved one is
-   * the same: the saved one is wrong if the bot stopped before the storage had the latest
+   * @param force recompute the menu even if it was checked recently or has just failed, and send it to Telegram even
+   * if the saved one is the same: the saved one is wrong if the bot stopped before the storage had the latest
    */
   private async syncUserMenu(ctx: OC, force = false): Promise<void> {
     const { from, chat } = ctx
@@ -754,9 +756,9 @@ export class ManagedCommands<
     const menus = this.menus
     if (!menus) return
     const now = Date.now()
-    const retryAt = this.userMenuRetryAt.get(key)
-    if (retryAt !== undefined) {
-      if (now < retryAt) return
+    const retry = this.userMenuRetryAt.get(key)
+    if (retry) {
+      if (now < (force ? retry.allowedAt : retry.at)) return
       this.userMenuRetryAt.delete(key)
     }
 
@@ -781,16 +783,16 @@ export class ManagedCommands<
         MENU_STORAGE_TIMEOUT_MS
       )
     } catch (error) {
-      this.waitToRetryUserMenu(key, this.retryAt(error))
+      this.waitToRetryUserMenu(key, this.retryAfter(error))
       menus.onError(error)
     }
   }
 
-  private waitToRetryUserMenu(key: string, retryAt: number) {
+  private waitToRetryUserMenu(key: string, retry: MenuRetry) {
     const waits = this.userMenuRetryAt
     if (waits.size >= MAX_MENU_RETRY_WAITS) {
       const now = Date.now()
-      for (const [k, at] of waits) if (at <= now) waits.delete(k)
+      for (const [k, { at }] of waits) if (at <= now) waits.delete(k)
       // still full: let go of the oldest waits (a Map iterates in insertion order)
       for (const k of waits.keys()) {
         if (waits.size < MAX_MENU_RETRY_WAITS) break
@@ -798,7 +800,7 @@ export class ManagedCommands<
       }
     }
     waits.delete(key)
-    waits.set(key, retryAt)
+    waits.set(key, retry)
   }
 
   /**

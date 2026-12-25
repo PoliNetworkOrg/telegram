@@ -358,7 +358,8 @@ describe("ManagedCommands: /help and menus tell exactly what can run", () => {
     const chat = groups.plain
     tg.setAdmin(chat, users.admin)
     const allowed = await tg.send(bot, users.secretHolder, "/help secret", { chat })
-    expect(allowed.reply).toBe("Use this command in a private chat with me.")
+    // Telegram refuses a message with an unescaped period
+    expect(allowed.replies[0].raw).toBe("Use this command in a private chat with me\\.")
     expect(allowed.replies[0].ephemeralTo).toBe(users.secretHolder.id)
     expect((await tg.send(bot, users.admin, "/help secret", { chat })).reply).toContain("Command not found")
 
@@ -632,6 +633,26 @@ describe("ManagedCommands: menus under failures and concurrency", () => {
     allowed = false
     await tg.send(bot, user, "/help", { chat: group })
     expect(tg.menuCommandsOf(user, group)).toEqual(["hi", "help"])
+  })
+
+  it.each([
+    ["right away after a failure", {}, true],
+    ["but not before Telegram allows it", { retry_after: 30 }, false],
+  ])("/help updates the menu %s", async (_, parameters, updated) => {
+    const { tg, user, group, ...env } = moderated(async () => ({ allowed: true }))
+    const bot = await env.bot
+    let fail = true
+    tg.on("setMyCommands", (payload) => {
+      if (fail && (payload.scope as { type: string }).type === "chat_member")
+        throw new FakeTelegramError("Failed", 429, parameters)
+      return true
+    })
+    await tg.send(bot, user, "/hi", { chat: group })
+    fail = false
+
+    expect((await tg.send(bot, user, "/hi", { chat: group })).called("setMyCommands")).toEqual([])
+    const help = await tg.send(bot, user, "/help", { chat: group })
+    expect(help.called("setMyCommands")).toHaveLength(updated ? 1 : 0)
   })
 
   it.each(["read", "write"] as const)("gives up on a storage %s that never answers, and retries", async (method) => {
