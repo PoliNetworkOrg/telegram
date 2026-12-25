@@ -18,6 +18,7 @@ import { explicitReply, isFromPrivateChat } from "@/utils/chat"
 import { fmt } from "@/utils/format"
 import { KeyedQueue } from "@/utils/keyed-queue"
 import { ephemeral, scheduleDelete } from "@/utils/messages"
+import { withTimeout } from "@/utils/wait"
 import type { CommandsCollection } from "./collection"
 import type {
   AccessControl,
@@ -217,6 +218,8 @@ export interface CommandsMenuOptions<TAccess extends AccessControl = DefaultAcce
 
 /** At most this many users are waiting to retry their menu, the ones that failed first are let go early */
 const MAX_MENU_RETRY_WAITS = 10_000
+/** A storage that never answers must not hold back the later menu updates of the same user */
+const MENU_STORAGE_TIMEOUT_MS = 2_000
 
 export type ManagedCommandsOptions<
   OC extends Context,
@@ -638,6 +641,8 @@ export class ManagedCommands<
   /** Whether an update is worth checking the menu of its sender, see {@link CommandsMenuOptions} */
   private mayNeedOwnMenu(ctx: OC): boolean {
     if (!ctx.message) return false
+    // refreshes the menu on its own
+    if (ctx.hasCommand(HELP_TRIGGER)) return false
     return isFromPrivateChat(ctx) || ctx.hasCommand([...this.registeredTriggers])
   }
 
@@ -735,7 +740,8 @@ export class ManagedCommands<
   /**
    * Gives the sender of the update their own menu in its chat, if their commands differ from the default.
    * Never throws.
-   * @param force recompute the menu even if it was checked recently
+   * @param force recompute the menu even if it was checked recently, and send it to Telegram even if the saved one is
+   * the same: the saved one is wrong if the bot stopped before the storage had the latest
    */
   private async syncUserMenu(ctx: OC, force = false): Promise<void> {
     const { from, chat } = ctx
@@ -755,14 +761,14 @@ export class ManagedCommands<
     }
 
     try {
-      const saved = await menus.storage.read(key)
+      const saved = await withTimeout(Promise.resolve(menus.storage.read(key)), MENU_STORAGE_TIMEOUT_MS)
       if (!force && saved && now - saved.checkedAt < menus.refreshAfterMs) return
 
       // the update may not be a command, but only its sender and chat are looked at
       const commands = await this.ownMenuHere(ctx as CommandContext<OC>)
 
       // without a saved menu, the user is assumed to have the default one
-      if (!sameMenu(commands, saved?.commands ?? null)) {
+      if (force || !sameMenu(commands, saved?.commands ?? null)) {
         const scope: BotCommandScope =
           chat.type === "private"
             ? { type: "chat", chat_id: chat.id }
@@ -770,7 +776,10 @@ export class ManagedCommands<
         if (commands) await ctx.api.setMyCommands(commands, { scope })
         else await ctx.api.deleteMyCommands({ scope })
       }
-      await menus.storage.write(key, { commands, checkedAt: now })
+      await withTimeout(
+        Promise.resolve(menus.storage.write(key, { commands, checkedAt: now })),
+        MENU_STORAGE_TIMEOUT_MS
+      )
     } catch (error) {
       this.waitToRetryUserMenu(key, this.retryAt(error))
       menus.onError(error)

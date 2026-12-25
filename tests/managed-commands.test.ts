@@ -1,4 +1,4 @@
-import type { Bot, Context } from "grammy"
+import { type Bot, type Context, MemorySessionStorage } from "grammy"
 import type { Chat, User } from "grammy/types"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
@@ -7,6 +7,7 @@ import {
   ManagedCommands,
   type ManagedCommandsFlavor,
   type ManagedCommandsHooks,
+  type StoredCommandsMenu,
 } from "@/lib/managed-commands"
 import { FakeTelegram, FakeTelegramError } from "./harness/telegram"
 
@@ -547,12 +548,16 @@ describe("ManagedCommands: commands menus", () => {
 })
 
 describe("ManagedCommands: menus under failures and concurrency", () => {
-  function moderated(isModerator: () => Promise<{ allowed: boolean; unavailable?: boolean }>, blocking = true) {
+  function moderated(
+    isModerator: () => Promise<{ allowed: boolean; unavailable?: boolean }>,
+    blocking = true,
+    storage = new MemorySessionStorage<StoredCommandsMenu>()
+  ) {
     const tg = new FakeTelegram()
     const onError = vi.fn()
     const commands = new ManagedCommands<Ctx, CommandScopedContext, AccessControl>({
       authorize: async ({ command }) => (command.permissions ? isModerator() : { allowed: true }),
-      menus: { blocking, refreshAfterMs: 60_000, onError },
+      menus: { blocking, refreshAfterMs: 60_000, onError, storage },
     })
       .createCommand({ trigger: "hi", scope: "group", handler: async () => {} })
       .createCommand({ trigger: "ban", scope: "group", permissions: {}, handler: async () => {} })
@@ -612,6 +617,45 @@ describe("ManagedCommands: menus under failures and concurrency", () => {
     const help = await tg.send(await env.bot, user, "/help", { chat: group })
     const scopes = help.called("setMyCommands").map((c) => (c.payload.scope as { type: string }).type)
     expect(scopes.filter((s) => s === "chat_member")).toHaveLength(1)
+  })
+
+  it("/help repairs a menu whose saved state was lost", async () => {
+    let allowed = true
+    const storage = new MemorySessionStorage<StoredCommandsMenu>()
+    const { tg, user, group, ...env } = moderated(async () => ({ allowed }), true, storage)
+    const bot = await env.bot
+    await tg.send(bot, user, "/hi", { chat: group })
+    expect(tg.menuCommandsOf(user, group)).toContain("ban")
+
+    // the bot stopped before the storage had the custom menu: it still says that the user has the default one
+    storage.write(`${group.id}:${user.id}`, { commands: null, checkedAt: 0 })
+    allowed = false
+    await tg.send(bot, user, "/help", { chat: group })
+    expect(tg.menuCommandsOf(user, group)).toEqual(["hi", "help"])
+  })
+
+  it.each(["read", "write"] as const)("gives up on a storage %s that never answers, and retries", async (method) => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    try {
+      const storage = new MemorySessionStorage<StoredCommandsMenu>()
+      const { tg, onError, user, group, ...env } = moderated(async () => ({ allowed: true }), true, storage)
+      const bot = await env.bot
+      const stalled = vi.spyOn(storage, method).mockReturnValue(new Promise<never>(() => {}) as never)
+
+      const sent = tg.send(bot, user, "/hi", { chat: group })
+      await vi.advanceTimersByTimeAsync(2_000)
+      await sent
+      expect(onError).toHaveBeenCalledTimes(1)
+
+      stalled.mockRestore()
+      vi.setSystemTime(Date.now() + 61_000)
+      await tg.send(bot, user, "/hi", { chat: group })
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(tg.menuCommandsOf(user, group)).toEqual(["hi", "ban", "help"])
+      expect(storage.read(`${group.id}:${user.id}`)?.commands).toHaveLength(3)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("waits as long as the most limited of the default menus", async () => {
