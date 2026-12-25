@@ -34,6 +34,8 @@ export type CampaignReviewEvidence = {
   suspicion?: CampaignSuspicion
   attempts?: number
   firstAttemptAt?: number
+  /** For a join after an attempt whose card could not be delivered, so that this is the first card. */
+  isEarlierCardMissing?: boolean
   mutedUntil?: Date
   /** A mute found when the account joined, which stays instead of the usual text-only limit. */
   alreadyMuted?: boolean
@@ -206,7 +208,7 @@ function formatMessage(message: NonNullable<CampaignReviewEvidence["message"]>):
 }
 
 function formatStatus(
-  { message, mutedUntil, alreadyMuted, attempts }: CampaignReviewEvidence,
+  { message, mutedUntil, alreadyMuted, attempts, isEarlierCardMissing }: CampaignReviewEvidence,
   suspicion: CampaignSuspicion
 ): FormattedString[] {
   if (!message && suspicion === "low" && alreadyMuted)
@@ -215,17 +217,17 @@ function formatStatus(
     ]
   if (!message && suspicion === "low")
     return [
-      fmt`👀 ${bold("Now:")} it can write text only, and every message is checked. This lasts until you decide or it sends something suspicious: then a temporary mute takes over and a new card replaces this one. It has not written anything yet, so you are judging the profile alone.`,
+      fmt`👀 ${bold("Now:")} it can write text only, and every message is checked. This lasts until you decide or it sends something suspicious: then a mute takes over and a new card replaces this one. It has not written anything yet, so you are judging the profile alone.`,
     ]
   if (!message && attempts)
     return [
-      fmt`🔒 ${bold("Now:")} it can read but not write until you decide. It joined again after sending something suspicious, shown on the card that this one replaces.`,
+      fmt`🔒 ${bold("Now:")} it can read but not write until you decide. It joined again after sending something suspicious, ${isEarlierCardMissing ? "but the card about that message could not be delivered: look for a copy of the message in this topic" : "shown on the card that this one replaces"}.`,
     ]
   if (!message)
     return [
       fmt`🔒 ${bold("Now:")} it can read but not write until you decide. It has not written anything yet, so you are judging the profile alone.`,
     ]
-  const mute = `the account is muted${mutedUntil ? ` until ${fmtDate(mutedUntil)}` : " until you decide"}`
+  const mute = `the account is muted${mutedUntil ? ` until ${fmtDate(mutedUntil)}` : " with no end date, until you decide"}`
   if (!message.undeletedUrl) return [fmt`🔒 ${bold("Now:")} the message is deleted and ${mute}.`]
   return [
     fmt`🔒 ${bold("Now:")} ${mute}.`,

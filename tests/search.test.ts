@@ -139,6 +139,15 @@ describe("/search in a group", () => {
     })
   })
 
+  it("shows the title of a channel in code, so that a link in it stays text", async () => {
+    searchGroups.mockResolvedValue({ count: 1, groups: [{ title: "Analisi 1", link: "https://t.me/+Group1" }] })
+    const channel = { id: -1002, type: "channel" as const, title: "https://t.me/+AbCdEf @spam" }
+    const from = { id: 136817688, first_name: "Channel", is_bot: true }
+    await bot.handleUpdate(searchUpdate(`/search ${QUERY}`, { from, sender_chat: channel }))
+
+    expect(answer().text).toContain("`https://t\\.me/\\+AbCdEf @spam` \\[`\\-1002`\\]")
+  })
+
   it("logs why the answer could not be sent, without its text", async () => {
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined)
     searchGroups.mockResolvedValue({ count: 0, groups: [] })

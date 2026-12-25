@@ -97,8 +97,8 @@ describe("report menu", () => {
     mocks.entries.clear()
     mocks.authorizeAction.mockResolvedValue({ allowed: true, basis: "idp_permission" })
     mocks.banAll.mockResolvedValue({ started: true, message: "started" })
-    mocks.ban.mockResolvedValue(ok({ messagesDeleted: true }))
-    mocks.kick.mockResolvedValue(ok({ messagesDeleted: true }))
+    mocks.ban.mockResolvedValue(ok({ messagesDeleted: true, kept: [] }))
+    mocks.kick.mockResolvedValue(ok({ messagesDeleted: true, kept: [] }))
     mocks.deleteMessages.mockResolvedValue(ok(null))
   })
 
@@ -198,7 +198,7 @@ describe("report menu", () => {
       steps.push("ban started")
       await new Promise((resolve) => setTimeout(resolve, 10))
       steps.push("ban finished")
-      return ok({ messagesDeleted: true })
+      return ok({ messagesDeleted: true, kept: [] })
     })
     mocks.banAll.mockImplementation(async () => {
       steps.push("ban all started")

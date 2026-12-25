@@ -1,6 +1,6 @@
-import { GrammyError } from "grammy"
+import { type Api, GrammyError } from "grammy"
+import type { ChatMember } from "grammy/types"
 import { KeyedQueue } from "@/utils/keyed-queue"
-import type { ModuleShared } from "@/utils/types"
 
 const members = new KeyedQueue()
 
@@ -12,20 +12,28 @@ export function changeMember<R>(chatId: number, userId: number, change: () => Pr
   return members.run(`${chatId}:${userId}`, change)
 }
 
+/** Reads the status of a user in a chat; null if Telegram does not know them there. */
+export async function readMember(
+  api: Pick<Api, "getChatMember">,
+  chatId: number,
+  userId: number
+): Promise<ChatMember | null> {
+  return await api.getChatMember(chatId, userId).catch((error: unknown) => {
+    if (error instanceof GrammyError && error.error_code === 400) return null
+    throw error
+  })
+}
+
 /**
  * When the ban of a user ends, in Unix time: `Infinity` if never, `null` if the user is not banned.
  * A kick counts as well, since it is a short ban.
  */
 export async function bannedUntil(
-  api: Pick<ModuleShared["api"], "getChatMember">,
+  api: Pick<Api, "getChatMember">,
   chatId: number,
   userId: number
 ): Promise<number | null> {
-  const member = await api.getChatMember(chatId, userId).catch((error: unknown) => {
-    // Telegram does not know the user in this chat, so there is no ban
-    if (error instanceof GrammyError && error.error_code === 400) return null
-    throw error
-  })
+  const member = await readMember(api, chatId, userId)
   if (member?.status !== "kicked") return null
   return member.until_date || Number.POSITIVE_INFINITY
 }

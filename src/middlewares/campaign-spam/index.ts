@@ -7,8 +7,8 @@ import { logger } from "@/logger"
 import { modules } from "@/modules"
 import { automaticModerator, Moderation } from "@/modules/moderation"
 import { measureForkDuration, type TelemetryContextFlavor, TrackedMiddleware } from "@/modules/telemetry"
-import { stripChatId } from "@/utils/chat"
-import { type Duration, duration } from "@/utils/duration"
+import { messageUrl } from "@/utils/chat"
+import { duration } from "@/utils/duration"
 import { getText } from "@/utils/messages"
 import { throttle } from "@/utils/throttle"
 import type { Context } from "@/utils/types"
@@ -30,7 +30,7 @@ import {
   isLearnableCampaignSignature,
 } from "./classifier"
 import { countEmoji } from "./disguise"
-import { applyHold, type HoldOutcome, liftFirstPostHold, mutedUntil, muteEnd, undoHold } from "./member-hold"
+import { applyHold, type HoldOutcome, isTextOnlyHold, liftFirstPostHold, muteEnd, undoHold } from "./member-hold"
 import { campaignMessageInput } from "./message-input"
 import {
   CAMPAIGN_REVIEW_RETENTION_SECONDS,
@@ -66,6 +66,12 @@ async function applyPendingHold(
   if (state !== "review" && state !== "supervised") return null
   // The hold lasts as long as its Redis state, so moderators can always lift it.
   return applyHold(api, chatId, userId, state, CAMPAIGN_REVIEW_RETENTION_SECONDS)
+}
+
+/** How long the text-only hold of an account in this state can last; 0 if it has none. */
+function textOnlyHoldSeconds(state: CampaignPendingState | null): number {
+  if (state === "supervised") return CAMPAIGN_REVIEW_RETENTION_SECONDS
+  return state === "first_post" ? campaignSpamConfig.pendingMemberSeconds : 0
 }
 
 /** What a join found, and the hold it applied, to put everything back when it cannot be completed. */
@@ -121,6 +127,28 @@ type MessageEditEvidence = NonNullable<NonNullable<CampaignReviewEvidence["messa
 const reportDependencyError = throttle((error: unknown, operation: string) => {
   logger.error({ error, operation }, "[CampaignSpam] Dependency error; failing open")
 }, 60_000)
+
+/** Reports an operation that failed. One skipped because the account stayed busy says which, as it is not retried. */
+function reportOperationError(error: unknown, operation: string, actorId: number, chatId: number) {
+  if (error instanceof CampaignActorOperationBusyError)
+    logger.error({ actorId, chatId, operation }, "[CampaignSpam] Account still busy; operation skipped")
+  else reportDependencyError(error, operation)
+}
+
+/** How far an operation got with a suspicious message, for what is left to do when it fails. */
+type MessageHandling = {
+  /** The copy already in the action-required topic. */
+  evidenceId: number | null
+  /** Whether the message is deleted, or stays for a reason that the operation already dealt with. */
+  isDone: boolean
+}
+
+/** Destinations not visible in the text: hidden links and buttons. */
+const hiddenLinks = ({ text, linkUrls = [], buttonUrls = [] }: ReturnType<typeof campaignMessageInput>) =>
+  [...linkUrls, ...buttonUrls].filter((url) => !text.includes(url))
+
+/** When the author wrote a message as it is now. Telegram rounds it down to the second. */
+const writtenAt = (message: Message) => (message.edit_date ?? message.date) * 1000
 
 /** Converts a Telegram message into protected campaign classifier signals. */
 function messageSignals(message: Message): CampaignMessageSignals {
@@ -344,6 +372,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     if (stored !== null && HOLD_STRICTNESS[stored] > HOLD_STRICTNESS[state])
       return { ...admission, earlierHold: stored }
     if (await hasOutgrownLow(mutations, chatId, state)) {
+      // Without any card nobody could decide on the account: the join sends one, at the level of the message.
+      if ((await mutations.openReview(chatId))?.cardMessageId === null) return { ...admission, state: "review" }
       await this.reputation.markPending(chatId, actorId, state)
       return { ...admission, earlierHold: state }
     }
@@ -361,12 +391,20 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
   ): Promise<boolean> {
     const joinedAt = Date.now()
     const previous = await mutations.openReview(review.chat.id)
+    const suspicion = joinSuspicion(review.reasons)
+    const isMessageStricter = previous?.suspicion === "high" || suspicion === "low"
     const cardMessageId = await this.queueReview(ctx, review, {
       joinedAt,
       matchingProfiles,
-      suspicion: previous?.suspicion === "high" ? "high" : joinSuspicion(review.reasons),
+      suspicion: isMessageStricter ? (previous?.suspicion ?? suspicion) : suspicion,
       ...keptMute(hold),
-      ...(hasMessageAttempts(previous) ? { attempts: previous.attempts, firstAttemptAt: previous.firstAttemptAt } : {}),
+      ...(hasMessageAttempts(previous)
+        ? {
+            attempts: previous.attempts,
+            firstAttemptAt: previous.firstAttemptAt,
+            isEarlierCardMissing: previous.cardMessageId === null,
+          }
+        : {}),
     })
     if (cardMessageId === null) return false
     // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
@@ -376,7 +414,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       ...previous,
       cardMessageId,
     })
-    if (previous) await modules.get("tgLogger").supersedeActionRequired(previous.cardMessageId, cardMessageId)
+    if (previous?.cardMessageId)
+      await modules.get("tgLogger").supersedeActionRequired(previous.cardMessageId, cardMessageId)
     return true
   }
 
@@ -467,20 +506,6 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     await this.enforceBanAll(ctx, signals, `Campaign spam: ${classification.reasons.join(", ")}`)
   }
 
-  /** The mute for a quarantined message, or the one already in force if it ends later; null if that one never ends. */
-  private async longestMute(ctx: MessageContext<C>, levelDuration: Duration): Promise<Duration | null> {
-    let end: number | null
-    try {
-      end = await mutedUntil(ctx.api, ctx.chatId, ctx.from.id)
-    } catch (error) {
-      reportDependencyError(error, "restriction lookup")
-      const isHeld = (await this.reputation.pendingState(ctx.chatId, ctx.from.id)) === "review"
-      end = isHeld ? Math.floor(Date.now() / 1000) + CAMPAIGN_REVIEW_RETENTION_SECONDS : null
-    }
-    if (end === null || end <= levelDuration.timestamp_s) return levelDuration
-    return Number.isFinite(end) ? duration.fromUntilDate(end) : null
-  }
-
   /** Mutes the sender, deletes the message, and asks moderators to decide on what it said. */
   private async quarantine(
     ctx: MessageContext<C>,
@@ -500,94 +525,169 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       signals: isLearnableCampaignSignature(signals) ? { signatureHash: signals.signatureHash } : undefined,
     })
 
-    try {
-      await this.reputation.runActorOperation(campaignActorFromUser(ctx.from), async (mutations) => {
-        const previous = await mutations.openReview(ctx.chatId)
-        const isRepeated = hasMessageAttempts(previous)
-        const attempts = (previous?.attempts ?? 0) + 1
-        const firstAttemptAt = isRepeated ? previous.firstAttemptAt : Date.now()
-        // A milder second message must not shorten the hold of an account already rated high.
-        const suspicion =
-          previous?.suspicion === "high" ? "high" : messageSuspicion(reasons, reputation.slowDistinctAuthors)
-        // Reviews often outlast the first mute, so an account that comes back is held longer.
-        const levelDuration = duration.zod.parse(
-          campaignSpamConfig.quarantineDurations[suspicion][isRepeated ? "repeat" : "first"]
-        )
+    const reason = `Campaign spam: ${reasons.join(", ")}`
 
-        const muteDuration = await this.longestMute(ctx, levelDuration)
+    await this.enforce(ctx, "campaign quarantine", reason, async (mutations, handling) => {
+      // Another chat may have confirmed the account while this message waited for its lease.
+      if (await mutations.isDenied()) return this.deleteKeepingCopy(ctx, reason)
+      const previous = await mutations.openReview(ctx.chatId)
+      // The rounding is harmless here: a muted account sends nothing.
+      const isSameAttempt = previous?.mutedAt !== undefined && writtenAt(ctx.msg) <= previous.mutedAt
+      const attempts = (previous?.attempts ?? 0) + (isSameAttempt ? 0 : 1)
+      const isRepeated = attempts > 1
+      const firstAttemptAt = hasMessageAttempts(previous) ? previous.firstAttemptAt : Date.now()
+      // A milder second message must not shorten the hold of an account already rated high.
+      const suspicion =
+        previous?.suspicion === "high" ? "high" : messageSuspicion(reasons, reputation.slowDistinctAuthors)
+      // Reviews often outlast the first mute, so an account that comes back is held longer.
+      const levelDuration = duration.zod.parse(
+        campaignSpamConfig.quarantineDurations[suspicion][isRepeated ? "repeat" : "first"]
+      )
 
-        // The mute below deletes the message, and a deleted message can no longer be forwarded.
-        const evidenceId = await tgLogger.preserveEvidence(ctx.msg)
-        await mutations.assertOwned()
-        const result = await Moderation.mute(
-          ctx.from,
-          chat,
-          automaticModerator(ctx.me),
-          muteDuration,
-          [ctx.msg],
-          `Campaign spam: ${reasons.join(", ")}`
-        )
-        if (result.isErr()) {
-          const { error } = result
-          if (error.code === "ALREADY_BANNED")
-            logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Author is already banned")
-          else logger.error({ error, actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Quarantine failed")
-          // The message is deleted before the mute, so this copy may be the only one left.
-          if (evidenceId !== null && !error.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
-          return
-        }
+      const state = await this.reputation.pendingState(ctx.chatId, ctx.from.id)
 
-        logger.info(
-          { actorId: ctx.from.id, chatId: ctx.chatId, suspicion, mutedUntil: muteDuration?.dateStr, attempts },
-          "[CampaignSpam] Message muted for review"
-        )
-        const cardMessageId = await this.queueReview(
-          ctx,
-          review,
-          {
-            message: {
-              text: input.text,
-              hiddenLinks: [...(input.linkUrls ?? []), ...(input.buttonUrls ?? [])].filter(
-                (url) => !input.text.includes(url)
-              ),
-              topics: signals.topics,
-              sentAt: ctx.msg.date * 1000,
-              undeletedUrl: result.value.messagesDeleted
-                ? undefined
-                : `https://t.me/c/${stripChatId(ctx.chatId)}/${ctx.msg.message_id}`,
-              edit,
-            },
-            suspicion,
-            attempts,
-            firstAttemptAt,
-            mutedUntil: muteDuration?.date,
-            joinedAt: reputation.joinedAt,
-            distinctAuthors: reputation.slowDistinctAuthors,
-            distinctChats: reputation.slowDistinctChats,
+      // A deleted message can no longer be forwarded.
+      const evidenceId = await tgLogger.preserveEvidence(ctx.msg)
+      handling.evidenceId = evidenceId
+      const isOnCard = isSameAttempt && suspicion === previous.suspicion && !previous.isCardMissing
+      // Without its copy, or if it cannot be deleted, moderators need a card with its text and its link.
+      if (isOnCard && evidenceId !== null && (await this.deleteMessage(ctx, reason))) return
+
+      await mutations.assertOwned()
+      const result = await Moderation.mute(
+        ctx.from,
+        chat,
+        automaticModerator(ctx.me),
+        levelDuration,
+        [ctx.msg],
+        reason,
+        // Only the level counts for an account that the guard itself holds text-only.
+        { isOwnHold: (limit) => isTextOnlyHold(limit, textOnlyHoldSeconds(state)) }
+      )
+      if (result.isErr()) {
+        const { error } = result
+        if (error.code === "ALREADY_BANNED")
+          logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Author is already banned")
+        else logger.error({ error, actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Quarantine failed")
+        // The message is deleted before the mute, so this copy may be the only one left.
+        if (evidenceId !== null && !error.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
+        return
+      }
+
+      handling.isDone = result.value.messagesDeleted
+
+      // What was in force can make the mute last longer than its level, or stay instead of it.
+      const [kept] = result.value.kept
+      const mutedAt = Date.now()
+      const muteEnd = kept ? (kept.until ?? undefined) : result.value.duration?.date
+      logger.info(
+        { actorId: ctx.from.id, chatId: ctx.chatId, suspicion, mutedUntil: muteEnd?.toISOString(), attempts },
+        "[CampaignSpam] Message muted for review"
+      )
+      const cardMessageId = await this.queueReview(
+        ctx,
+        review,
+        {
+          message: {
+            text: input.text,
+            hiddenLinks: hiddenLinks(input),
+            topics: signals.topics,
+            sentAt: ctx.msg.date * 1000,
+            undeletedUrl: result.value.messagesDeleted ? undefined : messageUrl(ctx.msg),
+            edit,
           },
-          evidenceId
-        )
-        if (cardMessageId === null) {
-          // An earlier card, if any, stays the current one, so moderators can still decide on this account.
-          // Without a card the copy is the only trace of a deleted message.
-          if (evidenceId !== null && !result.value.messagesDeleted) await tgLogger.discardEvidence(evidenceId)
-          // The mute is in force even without its card: a milder message must not replace it with a shorter one.
-          if (previous)
-            await mutations.updateOpenReview(ctx.chatId, { ...previous, attempts, firstAttemptAt, suspicion })
-          return
-        }
-        // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
-        await mutations.markCurrentReview(ctx.chatId, review.reviewId, {
-          cardMessageId,
+          suspicion,
           attempts,
           firstAttemptAt,
-          suspicion,
-        })
-        if (previous) await tgLogger.supersedeActionRequired(previous.cardMessageId, cardMessageId)
+          mutedUntil: muteEnd,
+          joinedAt: reputation.joinedAt,
+          distinctAuthors: reputation.slowDistinctAuthors,
+          distinctChats: reputation.slowDistinctChats,
+        },
+        evidenceId
+      )
+      if (cardMessageId === null) {
+        // An earlier card, if any, stays the current one, so moderators can still decide on this account.
+        // Without a card the copy is the only trace of a deleted message.
+        if (evidenceId !== null && !result.value.messagesDeleted) {
+          handling.evidenceId = null
+          await tgLogger.discardEvidence(evidenceId)
+        }
+        // The mute is in force even without its card: a milder message must not replace it with a shorter one.
+        const attempt = { attempts, firstAttemptAt, suspicion, mutedAt }
+        if (previous) await mutations.updateOpenReview(ctx.chatId, { ...previous, ...attempt, isCardMissing: true })
+        else await mutations.openReviewWithoutCard(ctx.chatId, attempt)
+        return
+      }
+      // Decisions need this actor's lease, so nobody can act on the card before it becomes current.
+      await mutations.markCurrentReview(ctx.chatId, review.reviewId, {
+        cardMessageId,
+        attempts,
+        firstAttemptAt,
+        suspicion,
+        mutedAt,
       })
+      if (previous?.cardMessageId) await tgLogger.supersedeActionRequired(previous.cardMessageId, cardMessageId)
+    })
+  }
+
+  /**
+   * Acts on the author of a message found suspicious, after any other operation on the same account. The message is only
+   * deleted if a moderator released the account after it was written, or if the operation fails.
+   */
+  private async enforce(
+    ctx: MessageContext<C>,
+    operation: string,
+    reason: string,
+    action: (mutations: CampaignActorMutations, handling: MessageHandling) => Promise<void>
+  ): Promise<void> {
+    const handling: MessageHandling = { evidenceId: null, isDone: false }
+    try {
+      await this.reputation.runActorOperation(
+        campaignActorFromUser(ctx.from),
+        async (mutations) => {
+          const releasedAt = await mutations.releasedAt()
+          // Telegram's times have no finer order than the second: in the second of the release, the account gets the
+          // benefit of the doubt. The message is deleted anyway, and the next one is enforced.
+          if (releasedAt === null || writtenAt(ctx.msg) > releasedAt) await action(mutations, handling)
+          else {
+            logger.info(
+              { actorId: ctx.from.id, chatId: ctx.chatId, operation },
+              "[CampaignSpam] Author was released after writing; only deleting the message"
+            )
+            await this.deleteKeepingCopy(ctx, reason)
+          }
+          handling.isDone = true
+        },
+        { wait: true }
+      )
     } catch (error) {
-      reportDependencyError(error, "campaign quarantine")
+      reportOperationError(error, operation, ctx.from.id, ctx.chatId)
+      if (!handling.isDone) await this.deleteKeepingCopy(ctx, reason, handling.evidenceId)
     }
+  }
+
+  /** Preserves evidence in the action-required topic before deleting a message that gets no card of its own. */
+  private async deleteKeepingCopy(
+    ctx: MessageContext<C>,
+    reason: string,
+    evidenceId: number | null = null
+  ): Promise<void> {
+    const tgLogger = modules.get("tgLogger")
+    if (evidenceId === null && (await tgLogger.preserveEvidence(ctx.msg)) === null) {
+      const input = campaignMessageInput(ctx.msg)
+      await tgLogger.logUnforwardedEvidence(ctx.msg, reason, [input.text, ...hiddenLinks(input)].join("\n").trim())
+    }
+    if (!(await this.deleteMessage(ctx, reason))) await tgLogger.logUndeletedMessage(ctx.msg, reason)
+  }
+
+  private async deleteMessage(ctx: MessageContext<C>, reason: string): Promise<boolean> {
+    const deleted = (await Moderation.deleteMessages([ctx.msg], ctx.me, reason)).isOk()
+    logger.info(
+      { actorId: ctx.from.id, chatId: ctx.chatId, deleted },
+      "[CampaignSpam] Tried to delete a message without a card"
+    )
+    return deleted
   }
 
   /**
@@ -596,78 +696,78 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
    */
   private async releasePendingMember(ctx: MessageContext<C>): Promise<void> {
     try {
-      await this.reputation.runActorOperation(campaignActorFromUser(ctx.from), async (mutations) => {
-        await mutations.assertOwned()
-        const currentState = await this.pendingMemberState(ctx.chatId, ctx.from.id)
-        if (!shouldAutoReleasePendingMember(currentState, true)) return
-        if (currentState === "first_post")
-          await liftFirstPostHold(ctx.api, ctx.chatId, ctx.from.id, campaignSpamConfig.pendingMemberSeconds)
-        await mutations.assertOwned()
-        await this.reputation.clearPending(ctx.chatId, ctx.from.id)
-        logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] First-post check passed")
-      })
+      await this.reputation.runActorOperation(
+        campaignActorFromUser(ctx.from),
+        async (mutations) => {
+          await mutations.assertOwned()
+          const currentState = await this.pendingMemberState(ctx.chatId, ctx.from.id)
+          if (!shouldAutoReleasePendingMember(currentState, true)) return
+          if (currentState === "first_post")
+            await liftFirstPostHold(ctx.api, ctx.chatId, ctx.from.id, campaignSpamConfig.pendingMemberSeconds)
+          await mutations.assertOwned()
+          await this.reputation.clearPending(ctx.chatId, ctx.from.id)
+          logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] First-post check passed")
+        },
+        { wait: true }
+      )
     } catch (error) {
-      reportDependencyError(error, "first-post check completion")
+      reportOperationError(error, "first-post check completion", ctx.from.id, ctx.chatId)
     }
   }
 
   /** Serializes the local ban, confirmed evidence, and one network BanAll job. */
   private async enforceBanAll(ctx: MessageContext<C>, signals: CampaignMessageSignals, reason: string) {
-    const actor = campaignActorFromUser(ctx.from)
-    try {
-      await this.reputation.runActorOperation(actor, async (mutations) => {
-        await mutations.assertOwned()
-        const localBan = await Moderation.ban(ctx.from, ctx.chat, automaticModerator(ctx.me), null, [ctx.msg], reason)
-        if (localBan.isErr()) {
-          logger.error(
-            { error: localBan.error, actorId: ctx.from.id, chatId: ctx.chatId },
-            "[CampaignSpam] Local ban failed"
-          )
-          return
-        }
-        logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Local ban applied")
-        // A banned account that says "hi" must not teach the network that "hi" is spam.
-        if (isLearnableCampaignSignature(signals)) await mutations.recordConfirmed(signals)
-        else await mutations.recordDeniedActor()
-        await this.reputation.clearPending(ctx.chatId, ctx.from.id).catch((error) => {
-          reportDependencyError(error, "confirmed member pending-state cleanup")
-        })
-
-        const claim = await this.reputation.claimBanAllOperation(ctx.from.id)
-        if (claim.status !== "claimed") {
-          logger.info(
-            { actorId: ctx.from.id, status: claim.status },
-            "[CampaignSpam] BanAll already claimed or completed"
-          )
-          return
-        }
-
-        try {
-          await Promise.all([mutations.assertOwned(), this.reputation.assertBanAllOperation(ctx.from.id, claim.token)])
-          const result = await modules
-            .get("tgLogger")
-            .banAll(ctx.from, automaticModerator(ctx.me), "BAN", "campaign_automatic", reason, claim.idempotencyKey)
-          await Promise.all([mutations.assertOwned(), this.reputation.assertBanAllOperation(ctx.from.id, claim.token)])
-          if (result.started || result.alreadyBanned) {
-            logger.info(
-              { actorId: ctx.from.id },
-              `[CampaignSpam] Network BanAll ${result.started ? "started" : "already in force"}`
-            )
-            const completed = await this.reputation.completeBanAllOperation(ctx.from.id, claim.token)
-            if (!completed) logger.warn({ actorId: ctx.from.id }, "[CampaignSpam] BanAll lease expired")
-            return
-          }
-
-          await this.reputation.releaseBanAllOperation(ctx.from.id, claim.token)
-          logger.error({ actorId: ctx.from.id }, "[CampaignSpam] BanAll could not start")
-        } catch (error) {
-          await this.reputation.releaseBanAllOperation(ctx.from.id, claim.token).catch(() => {})
-          reportDependencyError(error, "BanAll start")
-        }
+    await this.enforce(ctx, "confirmed campaign enforcement", reason, async (mutations, handling) => {
+      await mutations.assertOwned()
+      const localBan = await Moderation.ban(ctx.from, ctx.chat, automaticModerator(ctx.me), null, [ctx.msg], reason)
+      if (localBan.isErr()) {
+        logger.error(
+          { error: localBan.error, actorId: ctx.from.id, chatId: ctx.chatId },
+          "[CampaignSpam] Local ban failed"
+        )
+        return
+      }
+      handling.isDone = localBan.value.messagesDeleted
+      logger.info({ actorId: ctx.from.id, chatId: ctx.chatId }, "[CampaignSpam] Local ban applied")
+      // A banned account that says "hi" must not teach the network that "hi" is spam.
+      if (isLearnableCampaignSignature(signals)) await mutations.recordConfirmed(signals)
+      else await mutations.recordDeniedActor()
+      await this.reputation.clearPending(ctx.chatId, ctx.from.id).catch((error) => {
+        reportDependencyError(error, "confirmed member pending-state cleanup")
       })
-    } catch (error) {
-      reportDependencyError(error, "confirmed campaign enforcement")
-    }
+
+      const claim = await this.reputation.claimBanAllOperation(ctx.from.id)
+      if (claim.status !== "claimed") {
+        logger.info(
+          { actorId: ctx.from.id, status: claim.status },
+          "[CampaignSpam] BanAll already claimed or completed"
+        )
+        return
+      }
+
+      try {
+        await Promise.all([mutations.assertOwned(), this.reputation.assertBanAllOperation(ctx.from.id, claim.token)])
+        const result = await modules
+          .get("tgLogger")
+          .banAll(ctx.from, automaticModerator(ctx.me), "BAN", "campaign_automatic", reason, claim.idempotencyKey)
+        await Promise.all([mutations.assertOwned(), this.reputation.assertBanAllOperation(ctx.from.id, claim.token)])
+        if (result.started || result.alreadyBanned) {
+          logger.info(
+            { actorId: ctx.from.id },
+            `[CampaignSpam] Network BanAll ${result.started ? "started" : "already in force"}`
+          )
+          const completed = await this.reputation.completeBanAllOperation(ctx.from.id, claim.token)
+          if (!completed) logger.warn({ actorId: ctx.from.id }, "[CampaignSpam] BanAll lease expired")
+          return
+        }
+
+        await this.reputation.releaseBanAllOperation(ctx.from.id, claim.token)
+        logger.error({ actorId: ctx.from.id }, "[CampaignSpam] BanAll could not start")
+      } catch (error) {
+        await this.reputation.releaseBanAllOperation(ctx.from.id, claim.token).catch(() => {})
+        reportDependencyError(error, "BanAll start")
+      }
+    })
   }
 
   /** Records direct joins, so waiting does not bypass the first-post check, and holds suspicious profiles. */
@@ -694,7 +794,8 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
               await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, existingState)
             await mutations.assertOwned()
             return true
-          }
+          },
+          { wait: true }
         )
         if (replayed) {
           ctx.point.tag("campaign_spam_member_join_outcome", "join_request_replay")
@@ -702,71 +803,74 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         }
       } catch (error) {
         ctx.point.tag("campaign_spam_member_join_outcome", "restriction_replay_failed")
-        reportDependencyError(error, "join-request restriction replay")
+        reportOperationError(error, "join-request restriction replay", newMember.user.id, ctx.chat.id)
         return
       }
     }
 
     const exempt = await this.isJoinExempt(newMember.user.id)
     if (exempt === null || exempt) return
-
-    const joinReputation = await this.reputation.inspectJoin(campaignActorFromUser(newMember.user)).catch((error) => {
-      reportDependencyError(error, "direct-join profile inspection")
-      return null
-    })
-    const reviewReason = joinReputation ? classifyCampaignJoin(joinReputation).reviewReason : undefined
-    const review = reviewReason
-      ? createCampaignSpamReview({
-          source: "member_join",
-          target: newMember.user,
-          chat: ctx.chat,
-          reasons: [reviewReason],
-        })
-      : undefined
-    const pendingState = pendingStateFor(review)
+    const { chat } = ctx
 
     try {
-      await this.reputation.runActorOperation(campaignActorFromUser(newMember.user), async (mutations) => {
-        const admission = await this.inspectAdmission(mutations, ctx.chat.id, newMember.user.id, pendingState)
-        const { earlierHold, state } = admission
-        if (earlierHold) {
-          if (!(await hasOutgrownLow(mutations, ctx.chat.id, earlierHold)))
-            await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, earlierHold)
-          ctx.point.tag("campaign_spam_member_join_outcome", "earlier_review_kept")
-          return
-        }
-        try {
-          await mutations.assertOwned()
-          await this.reputation.markPending(ctx.chat.id, newMember.user.id, state)
-          await mutations.assertOwned()
-          admission.hold = await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, state)
-          await mutations.assertOwned()
-          ctx.point.tag("campaign_spam_member_join_outcome", review ? "restricted" : "unrestricted")
-          logger.info(
-            { actorId: newMember.user.id, chatId: ctx.chat.id, pendingState: state },
-            "[CampaignSpam] Direct join recorded"
-          )
-
-          if (
-            review &&
-            !(await this.queueJoinReview(ctx, review, joinReputation?.profileAuthors, admission.hold, mutations))
-          ) {
-            ctx.point.tag("campaign_spam_member_join_outcome", "review_delivery_fallback")
-            await this.cancelAdmission(ctx, ctx.chat.id, newMember.user.id, admission, undefined, mutations)
+      await this.reputation.runActorOperation(
+        campaignActorFromUser(newMember.user),
+        async (mutations) => {
+          // Read after the wait: the decision in progress may have released or confirmed the account.
+          const joinReputation = await this.reputation
+            .inspectJoin(campaignActorFromUser(newMember.user))
+            .catch((error) => {
+              reportDependencyError(error, "direct-join profile inspection")
+              return null
+            })
+          const reviewReason = joinReputation ? classifyCampaignJoin(joinReputation).reviewReason : undefined
+          const review = reviewReason
+            ? createCampaignSpamReview({
+                source: "member_join",
+                target: newMember.user,
+                chat,
+                reasons: [reviewReason],
+              })
+            : undefined
+          const pendingState = pendingStateFor(review)
+          const admission = await this.inspectAdmission(mutations, ctx.chat.id, newMember.user.id, pendingState)
+          const { earlierHold, state } = admission
+          if (earlierHold) {
+            if (!(await hasOutgrownLow(mutations, ctx.chat.id, earlierHold)))
+              await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, earlierHold)
+            ctx.point.tag("campaign_spam_member_join_outcome", "earlier_review_kept")
+            return
           }
-        } catch (error) {
-          await this.cancelAdmission(ctx, ctx.chat.id, newMember.user.id, admission, review, mutations)
-          throw error
-        }
-      })
+          try {
+            await mutations.assertOwned()
+            await this.reputation.markPending(ctx.chat.id, newMember.user.id, state)
+            await mutations.assertOwned()
+            admission.hold = await applyPendingHold(ctx.api, ctx.chat.id, newMember.user.id, state)
+            await mutations.assertOwned()
+            ctx.point.tag("campaign_spam_member_join_outcome", review ? "restricted" : "unrestricted")
+            logger.info(
+              { actorId: newMember.user.id, chatId: ctx.chat.id, pendingState: state },
+              "[CampaignSpam] Direct join recorded"
+            )
+
+            if (
+              review &&
+              !(await this.queueJoinReview(ctx, review, joinReputation?.profileAuthors, admission.hold, mutations))
+            ) {
+              ctx.point.tag("campaign_spam_member_join_outcome", "review_delivery_fallback")
+              await this.cancelAdmission(ctx, ctx.chat.id, newMember.user.id, admission, undefined, mutations)
+            }
+          } catch (error) {
+            await this.cancelAdmission(ctx, ctx.chat.id, newMember.user.id, admission, review, mutations)
+            throw error
+          }
+        },
+        { wait: true }
+      )
     } catch (error) {
-      if (error instanceof CampaignActorOperationBusyError) {
-        ctx.point.tag("campaign_spam_member_join_outcome", "concurrent_operation")
-        return
-      }
-      ctx.point.tag("campaign_spam_member_join_outcome", "dependency_fallback")
-      reportDependencyError(error, "direct-join admission state")
-      return
+      const isBusy = error instanceof CampaignActorOperationBusyError
+      ctx.point.tag("campaign_spam_member_join_outcome", isBusy ? "concurrent_operation" : "dependency_fallback")
+      reportOperationError(error, "direct-join admission state", newMember.user.id, ctx.chat.id)
     }
   }
 
@@ -826,12 +930,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       return
     }
 
-    if (shouldDecline) {
-      await ctx.api.declineChatJoinRequest(ctx.chat.id, user.id)
-      ctx.point.tag("campaign_spam_join_outcome", "declined")
-      logger.info({ actorId: user.id, chatId: ctx.chat.id }, "[CampaignSpam] Join request declined")
-      return
-    }
+    if (shouldDecline) return this.declineJoinRequest(ctx)
 
     const review = joinClassification.reviewReason
       ? createCampaignSpamReview({
@@ -843,51 +942,63 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
       : undefined
     const pendingState = pendingStateFor(review)
     let approved = false
+    let isDenied = false
 
     try {
-      await this.reputation.runActorOperation(campaignActorFromUser(user), async (mutations) => {
-        const admission = await this.inspectAdmission(mutations, ctx.chat.id, user.id, pendingState)
-        const { state } = admission
-        if (admission.earlierHold) {
-          await this.reputation.recordJoin(user.id)
-          await mutations.assertOwned()
-          // Telegram keeps the restriction of an account that left; if it was gone, the member update restores it.
-          await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
-          approved = true
-          ctx.point.tag("campaign_spam_join_outcome", "approved_earlier_review_kept")
-          return
-        }
-        try {
-          await mutations.assertOwned()
-          await this.reputation.recordJoin(user.id)
-          await this.reputation.markPending(ctx.chat.id, user.id, state)
-          await mutations.assertOwned()
-          await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
-          approved = true
-          await mutations.assertOwned()
-          admission.hold = await applyPendingHold(ctx.api, ctx.chat.id, user.id, state)
-          await mutations.assertOwned()
-          ctx.point.tag("campaign_spam_join_outcome", review ? "approved_restricted" : "approved")
-          logger.info({ actorId: user.id, chatId: ctx.chat.id, pendingState: state }, "[CampaignSpam] Join approved")
-
-          if (
-            review &&
-            !(await this.queueJoinReview(ctx, review, joinReputation.profileAuthors, admission.hold, mutations))
-          ) {
-            ctx.point.tag("campaign_spam_join_outcome", "review_delivery_fallback")
-            await this.cancelAdmission(ctx, ctx.chat.id, user.id, admission, undefined, mutations)
-          }
-        } catch (error) {
-          if (approved) await this.cancelAdmission(ctx, ctx.chat.id, user.id, admission, review, mutations)
-          else {
+      await this.reputation.runActorOperation(
+        campaignActorFromUser(user),
+        async (mutations) => {
+          // The operation in progress may have confirmed the account.
+          isDenied = await mutations.isDenied()
+          if (isDenied) return
+          const admission = await this.inspectAdmission(mutations, ctx.chat.id, user.id, pendingState)
+          const { state } = admission
+          if (admission.earlierHold) {
+            await this.reputation.recordJoin(user.id)
             await mutations.assertOwned()
-            if (admission.stored) await this.reputation.markPending(ctx.chat.id, user.id, admission.stored)
-            else await this.reputation.clearPending(ctx.chat.id, user.id)
+            // Telegram keeps the restriction of an account that left; if it was gone, the member update restores it.
+            await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
+            approved = true
+            ctx.point.tag("campaign_spam_join_outcome", "approved_earlier_review_kept")
+            return
           }
-          throw error
-        }
-      })
+          try {
+            await mutations.assertOwned()
+            await this.reputation.recordJoin(user.id)
+            await this.reputation.markPending(ctx.chat.id, user.id, state)
+            await mutations.assertOwned()
+            await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
+            approved = true
+            await mutations.assertOwned()
+            admission.hold = await applyPendingHold(ctx.api, ctx.chat.id, user.id, state)
+            await mutations.assertOwned()
+            ctx.point.tag("campaign_spam_join_outcome", review ? "approved_restricted" : "approved")
+            logger.info({ actorId: user.id, chatId: ctx.chat.id, pendingState: state }, "[CampaignSpam] Join approved")
+
+            if (
+              review &&
+              !(await this.queueJoinReview(ctx, review, joinReputation.profileAuthors, admission.hold, mutations))
+            ) {
+              ctx.point.tag("campaign_spam_join_outcome", "review_delivery_fallback")
+              await this.cancelAdmission(ctx, ctx.chat.id, user.id, admission, undefined, mutations)
+            }
+          } catch (error) {
+            if (approved) await this.cancelAdmission(ctx, ctx.chat.id, user.id, admission, review, mutations)
+            else {
+              await mutations.assertOwned()
+              if (admission.stored) await this.reputation.markPending(ctx.chat.id, user.id, admission.stored)
+              else await this.reputation.clearPending(ctx.chat.id, user.id)
+            }
+            throw error
+          }
+        },
+        { wait: true }
+      )
     } catch (error) {
+      if (isDenied) {
+        reportOperationError(error, "join admission state", user.id, ctx.chat.id)
+        return this.declineJoinRequest(ctx)
+      }
       if (!approved) {
         try {
           await ctx.api.approveChatJoinRequest(ctx.chat.id, user.id)
@@ -903,8 +1014,16 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         : "approval_failed"
       ctx.point.tag("campaign_spam_join_outcome", outcome)
       logger.warn({ actorId: user.id, chatId: ctx.chat.id, outcome }, "[CampaignSpam] Join admission fallback")
-      reportDependencyError(error, "join admission state")
+      reportOperationError(error, "join admission state", user.id, ctx.chat.id)
       return
     }
+    if (isDenied) await this.declineJoinRequest(ctx)
+  }
+
+  private async declineJoinRequest(ctx: Filter<C, "chat_join_request">): Promise<void> {
+    const actorId = ctx.chatJoinRequest.from.id
+    await ctx.api.declineChatJoinRequest(ctx.chat.id, actorId)
+    ctx.point.tag("campaign_spam_join_outcome", "declined")
+    logger.info({ actorId, chatId: ctx.chat.id }, "[CampaignSpam] Join request declined")
   }
 }
