@@ -13,7 +13,8 @@
     "test": "vitest run",
     "typecheck": "tsgo --noEmit",
     "check": "biome check",
-    "check:fix": "biome check --write --unsafe"
+    "check:fix": "biome check --write --unsafe",
+    "docs": "typedoc"
   },
   "keywords": [],
   "author": "",
@@ -27,6 +28,9 @@
     "ts-node": "^10.9.2",
     "tsup": "^8.4.0",
     "tsx": "^4.19.3",
+    "typedoc": "^0.28.20",
+    "typedoc-docusaurus-theme": "^1.4.2",
+    "typedoc-plugin-markdown": "^4.11.0",
     "typescript": "^6.0.3",
     "vitest": "^4.1.5"
   },
