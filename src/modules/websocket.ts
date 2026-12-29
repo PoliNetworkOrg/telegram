@@ -7,11 +7,13 @@ import { env } from "@/env"
 import { Module } from "@/lib/modules"
 import { logger } from "@/logger"
 import { MessageUserStorage } from "@/middlewares/message-user-storage"
+import { redis } from "@/redis"
 import { duration } from "@/utils/duration"
 import type { ModuleShared } from "@/utils/types"
 import { changeMember } from "./moderation/member-status"
 import type { ModerationItems } from "./moderation-items"
 import type { PressAnswer, PressRequest } from "./moderation-items/contract"
+import { PromotionPoster, PromotionSends, type PromotionSocket } from "./post-promotion"
 import { IdempotentPosts, postRegulation } from "./post-regulation"
 import type { TgLogger } from "./tg-logger"
 import type { GrantActor } from "./tg-logger/types"
@@ -65,6 +67,10 @@ export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger; 
   private lastErrorCode: string | null = null
   private tokenAuth = new SocketTokenAuth(serviceTokens, { logger })
   private regulationPosts = new IdempotentPosts()
+  private promotions = new PromotionPoster({
+    sends: new PromotionSends(redis),
+    posterBaseUrl: `https://${env.AZURE_BLOB_STORAGE_ACCOUNT}.blob.core.windows.net/${env.AZURE_BLOB_STORAGE_CONTAINER}/`,
+  })
 
   constructor() {
     super()
@@ -193,6 +199,11 @@ export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger; 
       if (error === null) logger.info({ chatId: data.chatId, messageIds }, "[WS] regulation posted")
       else logger.error({ error, messageIds }, "[WS] cannot post the regulation")
       cb(error, { messageIds })
+    })
+
+    const promotionSocket = this.io as unknown as PromotionSocket
+    promotionSocket.on("postPromotion", async (data, cb) => {
+      cb(await this.promotions.post(this.shared.api, data))
     })
 
     const moderationSocket = this.io as unknown as ModerationSocket

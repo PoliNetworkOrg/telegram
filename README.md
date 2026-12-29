@@ -188,6 +188,17 @@ safe, because an action already taken is not repeated.
 To add a button to one of these menus, give it an `id`, return an `outcome` when it takes effect, and add both to the
 backend's `src/moderation/contract.ts` first.
 
+## Association promotions
+
+At the scheduled time the backend asks the bot to post an approved promotion with the `postPromotion` socket command, one
+per group. The bot posts it as plain text, or as a photo with a caption, and answers `sent`, `refused` (certainly not
+posted) or `unknown` (perhaps posted). The code is in `src/modules/post-promotion.ts`.
+
+A missing message is better than a double one: only a 429 is tried again, and each `sendId` is recorded in Redis for 7
+days before sending, so a repeated command gets the first one's answer. Without Redis the bot sends nothing and answers
+`rate_limited`, retryable: the contract has no reason of its own for a passing problem of the bot. Posters are
+downloaded only from the backend's storage (`AZURE_BLOB_STORAGE_ACCOUNT`, `AZURE_BLOB_STORAGE_CONTAINER`).
+
 ## IdP authorization
 
 The bot uses `@polinetwork/auth-kit` to obtain a cached `client_credentials` token with

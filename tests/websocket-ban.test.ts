@@ -11,6 +11,7 @@ vi.mock("socket.io-client", () => ({
 vi.mock("@/backend", () => ({ serviceTokens: { getToken: vi.fn(), invalidate: vi.fn() } }))
 vi.mock("@/env", () => ({ env: { BACKEND_URL: "backend" } }))
 vi.mock("@/logger", () => ({ logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
+vi.mock("@/redis", () => ({ redis: {} }))
 vi.mock("@/middlewares/message-user-storage", () => ({ MessageUserStorage: { getInstance: vi.fn() } }))
 
 import { WebSocketClient } from "@/modules/websocket"

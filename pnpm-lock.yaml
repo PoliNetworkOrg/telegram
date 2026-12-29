@@ -33,8 +33,8 @@ importers:
         specifier: ^1.4.0
         version: 1.4.0
       '@polinetwork/backend':
-        specifier: ^14.4.0
-        version: 14.4.0(@polinetwork/auth-kit@1.4.0)(@trpc/server@11.36.14(typescript@6.0.3))(socket.io-client@4.8.1)(zod@4.1.11)
+        specifier: ^15.17.0
+        version: 15.17.0(@polinetwork/auth-kit@1.4.0)(@trpc/server@11.36.14(typescript@6.0.3))(socket.io-client@4.8.1)(zod@4.1.11)
       '@socket.io/devalue-parser':
         specifier: ^0.1.0
         version: 0.1.0
@@ -612,11 +612,11 @@ packages:
     resolution: {integrity: sha512-H3mym5GQd7sEsQNdCegLNuB8wA7UkMCCOFNMfnW+htO+1hNe6/Qj0w3qzlAXvDEnXOxFFVHyx4ucgd6tm8ch+g==}
     engines: {node: '>=20.19'}
 
-  '@polinetwork/backend@14.4.0':
-    resolution: {integrity: sha512-2ClISrIKaGPGKXXqNYKFr3ntqvkJTUeZP8jv20dFCSIfVVoR2b9ZhJPAPViH1nqTYpNDI4MaRToYEH5Bv1RWyA==}
+  '@polinetwork/backend@15.17.0':
+    resolution: {integrity: sha512-xhTh+5qHZMsHi91XZxm0ecDbE5pDPP7kSzVT2peKnP0z9khoWWkKtl87V/OwwLS4CJjV48xcr4z7mo0snS/f/w==}
     peerDependencies:
       '@polinetwork/auth-kit': ^1.3.0
-      '@trpc/server': ^11.5.1
+      '@trpc/server': ^11.36.14
       socket.io-client: ^4.8.1
       zod: ^4.1.11
     peerDependenciesMeta:
@@ -2205,7 +2205,7 @@ snapshots:
       jose: 6.2.12
       zod: 4.1.11
 
-  '@polinetwork/backend@14.4.0(@polinetwork/auth-kit@1.4.0)(@trpc/server@11.36.14(typescript@6.0.3))(socket.io-client@4.8.1)(zod@4.1.11)':
+  '@polinetwork/backend@15.17.0(@polinetwork/auth-kit@1.4.0)(@trpc/server@11.36.14(typescript@6.0.3))(socket.io-client@4.8.1)(zod@4.1.11)':
     dependencies:
       '@trpc/server': 11.36.14(typescript@6.0.3)
       zod: 4.1.11
