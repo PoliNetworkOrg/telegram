@@ -315,18 +315,32 @@ describe("a rate limit", () => {
     expect(calls).toHaveLength(1)
   })
 
-  it("stops when the promotion becomes late while waiting", async () => {
+  it("does not wait when the promotion would be late afterwards", async () => {
+    replies = [failed(429, "Too Many Requests", { retry_after: 7 }), posted()]
+    const notAfter = new Date(Date.now() + 5_000).toISOString()
+
+    expect(await startBot().post(api, command({ notAfter }))).toEqual({
+      status: "refused",
+      reason: "late",
+      retryable: false,
+    })
+    expect(sleep).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(1)
+  })
+
+  it("stops when the wait lasts longer than planned and the promotion becomes late", async () => {
     let now = Date.now()
     sleep.mockImplementationOnce(async (ms) => {
-      now += ms
+      now += ms + 5_000
     })
-    replies = [failed(429, "Too Many Requests", { retry_after: 7 }), posted()]
+    replies = [failed(429, "Too Many Requests", { retry_after: 3 }), posted()]
     const answer = await startBot({ now: () => now }).post(
       api,
       command({ notAfter: new Date(now + 5_000).toISOString() })
     )
 
     expect(answer).toEqual({ status: "refused", reason: "late", retryable: false })
+    expect(sleep).toHaveBeenCalledOnce()
     expect(calls).toHaveLength(1)
   })
 })
