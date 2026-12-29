@@ -114,7 +114,9 @@ export class PromotionSends {
 /** The answer for a failed send. When it isn't certain that Telegram refused the message, it may have been posted. */
 function answerFor(error: unknown): PostPromotionAnswer {
   if (error instanceof NotSent) return error.answer
-  if (!(error instanceof GrammyError) || error.error_code >= 500) return { status: "unknown" }
+  // Only a 4xx is a refusal. A proxy's JSON, which isn't Telegram's, has no code at all.
+  if (!(error instanceof GrammyError) || !(error.error_code >= 400 && error.error_code < 500))
+    return { status: "unknown" }
 
   const { error_code: code, description, parameters } = error
   if (code === 429) return refused("rate_limited", true)
@@ -122,7 +124,10 @@ function answerFor(error: unknown): PostPromotionAnswer {
   if (parameters.migrate_to_chat_id !== undefined) return refused("not_in_group", true)
   if (/chat not found|not a member|kicked|deleted|deactivated|PEER_ID_INVALID|CHANNEL_PRIVATE/i.test(description))
     return refused("not_in_group")
-  if (code === 403 || /rights|_FORBIDDEN|CHAT_RESTRICTED|CHAT_ADMIN_REQUIRED|TOPIC_CLOSED/i.test(description))
+  if (
+    code === 403 ||
+    /rights|_FORBIDDEN|CHAT_RESTRICTED|CHAT_ADMIN_REQUIRED|USER_BANNED_IN_CHANNEL|TOPIC_CLOSED/i.test(description)
+  )
     return refused("no_rights")
   return refused("invalid")
 }

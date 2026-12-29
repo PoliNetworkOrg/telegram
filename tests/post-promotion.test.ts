@@ -106,7 +106,7 @@ beforeEach(async () => {
   })
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
   api = new Api("1:test", { apiRoot: `http://127.0.0.1:${(server.address() as AddressInfo).port}` })
-  // The same as in bot.ts.
+  // The same as in bot.ts, without the telemetry.
   api.config.use(retryReadsOnNetworkError())
   api.config.use(autoRetry(TELEGRAM_API_RETRY_OPTIONS))
   api.config.use(parseMode("MarkdownV2"))
@@ -216,6 +216,7 @@ describe("a failed send", () => {
   it.each([
     ["a dropped connection", dropped],
     ["a 5xx", failed(502, "Bad Gateway")],
+    ["an answer that isn't Telegram's", (res: ServerResponse) => json(res, { message: "gateway" })],
   ])("is `unknown` and not repeated after %s", async (_, reply) => {
     replies = [reply]
     for (const posterUrl of [null, POSTER]) {
@@ -241,6 +242,7 @@ describe("a failed send", () => {
     [400, "Bad Request: not enough rights to send text messages to the chat", "no_rights"],
     [400, "Bad Request: have no rights to send a message", "no_rights"],
     [400, "Bad Request: CHAT_WRITE_FORBIDDEN", "no_rights"],
+    [400, "Bad Request: USER_BANNED_IN_CHANNEL", "no_rights"],
     [400, "Bad Request: message is too long", "invalid"],
   ])("is refused for good on %i %s", async (code, description, reason) => {
     replies = [failed(code, description)]
@@ -268,6 +270,15 @@ describe("a rate limit", () => {
     expect(await startBot().post(api, command())).toMatchObject({ status: "sent" })
     expect(sleep).toHaveBeenCalledExactlyOnceWith(7_000)
     expect(calls).toHaveLength(2)
+  })
+
+  it("is waited out by the bot-wide autoRetry when short, uploading the poster again", async () => {
+    replies = [failed(429, "Too Many Requests", { retry_after: 1 }), posted()]
+
+    expect(await startBot().post(api, command({ posterUrl: POSTER }))).toMatchObject({ status: "sent" })
+    expect(sleep).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(2)
+    for (const call of calls) expect(call.body).toContain("PNG-BYTES")
   })
 
   it("is refused when the wait doesn't fit in the backend's timeout", async () => {
