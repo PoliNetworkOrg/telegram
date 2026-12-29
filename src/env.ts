@@ -14,6 +14,10 @@ export const env = createEnv({
     INFLUXDB_TOKEN: z.string().optional(),
     INFLUXDB_URL: z.string().default("http://localhost:8086"),
 
+    /** The backend's image storage, with its same names and defaults: posters are downloaded only from there. */
+    AZURE_BLOB_STORAGE_ACCOUNT: z.string().default("polinetworksa"),
+    AZURE_BLOB_STORAGE_CONTAINER: z.string().default("file-blobs"),
+
     // PoliNetwork IdP (RFC v3 §10.1, §12). The bot calls the backend only with its service token.
     IDP_PUBLIC_URL: z.url(),
     /** In-cluster address for requests; identifiers always come from IDP_PUBLIC_URL. */

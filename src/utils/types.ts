@@ -25,6 +25,8 @@ export type Context = TelemetryContextFlavor<ManagedCommandsFlavor<TContext>> & 
 
 export type ModuleShared = {
   api: Api
+  /** The same bot with no automatic retries and no default parse mode, for calls that must not repeat by themselves. */
+  directApi: Api
   botInfo: UserFromGetMe
 }
 
