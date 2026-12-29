@@ -195,9 +195,10 @@ per group. The bot posts it as plain text, or as a photo with a caption, and ans
 posted) or `unknown` (perhaps posted). The code is in `src/modules/post-promotion.ts`.
 
 A missing message is better than a double one: only a 429 is tried again, and each `sendId` is recorded in Redis for 7
-days before sending, so a repeated command gets the first one's answer. Without Redis the bot sends nothing and answers
-`rate_limited`, retryable: the contract has no reason of its own for a passing problem of the bot. Posters are
-downloaded only from the backend's storage (`AZURE_BLOB_STORAGE_ACCOUNT`, `AZURE_BLOB_STORAGE_CONTAINER`).
+days before sending, so a repeated command gets the first one's answer, or `unknown` if that answer isn't there yet or
+could not be saved. If the `sendId` cannot be recorded, the bot sends nothing and answers `rate_limited`, retryable: the
+contract has no reason of its own for a passing problem of the bot. If Redis goes away later, the message is still sent.
+Posters are downloaded only from the backend's storage (`AZURE_BLOB_STORAGE_ACCOUNT`, `AZURE_BLOB_STORAGE_CONTAINER`).
 
 ## IdP authorization
 

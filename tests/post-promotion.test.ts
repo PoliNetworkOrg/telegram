@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { createServer, type Server, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
-import { autoRetry } from "@grammyjs/auto-retry"
 import { parseMode } from "@grammyjs/parse-mode"
 import { Api } from "grammy"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -15,7 +14,6 @@ import {
   type PromotionPosterOptions,
   PromotionSends,
 } from "@/modules/post-promotion"
-import { retryReadsOnNetworkError, TELEGRAM_API_RETRY_OPTIONS } from "@/utils/bot-resilience"
 
 const CHAT = -1001234567890
 const STORAGE = "https://storage.example/file-blobs/"
@@ -106,9 +104,7 @@ beforeEach(async () => {
   })
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
   api = new Api("1:test", { apiRoot: `http://127.0.0.1:${(server.address() as AddressInfo).port}` })
-  // The same as in bot.ts, without the telemetry.
-  api.config.use(retryReadsOnNetworkError())
-  api.config.use(autoRetry(TELEGRAM_API_RETRY_OPTIONS))
+  // The bot's `directApi` has no parse mode: here it has one, to check that a default could not break the text.
   api.config.use(parseMode("MarkdownV2"))
 })
 afterEach(() => {
@@ -272,11 +268,11 @@ describe("a rate limit", () => {
     expect(calls).toHaveLength(2)
   })
 
-  it("is waited out by the bot-wide autoRetry when short, uploading the poster again", async () => {
+  it("is waited out with a poster too, uploading it whole again", async () => {
     replies = [failed(429, "Too Many Requests", { retry_after: 1 }), posted()]
 
     expect(await startBot().post(api, command({ posterUrl: POSTER }))).toMatchObject({ status: "sent" })
-    expect(sleep).not.toHaveBeenCalled()
+    expect(sleep).toHaveBeenCalledExactlyOnceWith(1_000)
     expect(calls).toHaveLength(2)
     for (const call of calls) expect(call.body).toContain("PNG-BYTES")
   })
@@ -286,6 +282,36 @@ describe("a rate limit", () => {
 
     expect(await startBot().post(api, command())).toEqual(NOT_NOW)
     expect(sleep).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(1)
+  })
+
+  it("counts the time Telegram took to answer, not only the waits", async () => {
+    let now = Date.now()
+    replies = [
+      (res, call) => {
+        now += 25_000
+        failed(429, "Too Many Requests", { retry_after: 10 })(res, call)
+      },
+      posted(),
+    ]
+
+    expect(await startBot({ now: () => now }).post(api, command())).toEqual(NOT_NOW)
+    expect(sleep).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(1)
+  })
+
+  it("is not tried again when a slow answer makes the promotion late", async () => {
+    let now = Date.now()
+    replies = [
+      (res, call) => {
+        now += 10_000
+        failed(429, "Too Many Requests", { retry_after: 1 })(res, call)
+      },
+      posted(),
+    ]
+    const notAfter = new Date(now + 1_000).toISOString()
+
+    expect(await startBot({ now: () => now }).post(api, command({ notAfter }))).toMatchObject({ reason: "late" })
     expect(calls).toHaveLength(1)
   })
 

@@ -203,7 +203,7 @@ export class WebSocketClient extends Module<ModuleShared, { tgLogger: TgLogger; 
 
     const promotionSocket = this.io as unknown as PromotionSocket
     promotionSocket.on("postPromotion", async (data, cb) => {
-      cb(await this.promotions.post(this.shared.api, data))
+      cb(await this.promotions.post(this.shared.directApi, data))
     })
 
     const moderationSocket = this.io as unknown as ModerationSocket

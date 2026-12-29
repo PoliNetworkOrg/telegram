@@ -3,7 +3,7 @@ import { hydrate } from "@grammyjs/hydrate"
 import { hydrateReply, parseMode } from "@grammyjs/parse-mode"
 import { run, sequentialize } from "@grammyjs/runner"
 import { Point } from "@influxdata/influxdb-client"
-import { Bot } from "grammy"
+import { Api, Bot } from "grammy"
 import type { Update } from "grammy/types"
 import { backendFor, backendHealthCheck } from "./backend"
 import { commands } from "./commands"
@@ -64,12 +64,17 @@ bot.api.config.use(retryReadsOnNetworkError())
 bot.api.config.use(autoRetry(TELEGRAM_API_RETRY_OPTIONS))
 bot.api.config.use(parseMode("MarkdownV2"))
 bot.api.config.use(tgApiTelemetry())
+
+const directApi = new Api(env.BOT_TOKEN)
+directApi.config.use(tgApiTelemetry())
+
 bot.use(sequentialize(getUpdateConcurrencyKeys))
 bot.use(telemetry())
 
 bot.init().then(() => {
   const sharedData: ModuleShared = {
     api: bot.api,
+    directApi,
     botInfo: bot.botInfo,
   }
   sharedDataInit.resolve(sharedData)

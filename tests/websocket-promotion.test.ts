@@ -21,7 +21,7 @@ it("answers the backend's postPromotion with what happened", async () => {
   const chat = { id: -1001234567890, type: "supergroup", title: "Group" }
   const sendMessage = vi.fn(async () => ({ message_id: 55, chat }))
   const client = new WebSocketClient()
-  Object.defineProperty(client, "shared", { value: { api: { sendMessage } } })
+  Object.defineProperty(client, "shared", { value: { directApi: { sendMessage } } })
   const cb = vi.fn()
   const notAfter = new Date(Date.now() + 60_000).toISOString()
   await (listeners.get("postPromotion") as Listener)(

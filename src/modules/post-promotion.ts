@@ -169,7 +169,7 @@ export class PromotionPoster {
     this.now = options.now ?? Date.now
   }
 
-  /** Never rejects. */
+  /** Never rejects. `api` must not retry by itself: each attempt has to pass the checks on the time. */
   async post(api: PromotionApi, payload: unknown): Promise<PostPromotionAnswer> {
     const deadline = this.now() + (this.options.budgetMs ?? BUDGET_MS)
     const parsed = payloadSchema.safeParse(payload)
@@ -221,7 +221,8 @@ export class PromotionPoster {
     const checkNotLate = () => {
       if (this.now() > notAfter) throw new NotSent(refused("late"), "too late")
     }
-    /** Runs right before each attempt. The bot-wide autoRetry may add one of its own, at most 3 s later. */
+    const sleep = this.options.sleep ?? wait
+    /** Checks the time right before each attempt, and before waiting for one that could no longer start. */
     const attempt = <T>(call: (signal: GrammySignal) => Promise<T>) =>
       retryOnRateLimit(
         () => {
@@ -230,7 +231,14 @@ export class PromotionPoster {
           if (left < minSendMs) throw new NotSent(NOT_NOW, "no time left")
           return call(AbortSignal.timeout(left) as unknown as GrammySignal)
         },
-        { maxTotalWaitMs: deadline - this.now() - minSendMs, sleep: this.options.sleep ?? wait }
+        {
+          // Slow answers use up the time too, not only the waits: `sleep` decides on what is really left.
+          maxTotalWaitMs: Number.POSITIVE_INFINITY,
+          sleep: async (ms) => {
+            if (this.now() + ms > deadline - minSendMs) throw new NotSent(NOT_NOW, "rate limited, no time to wait")
+            await sleep(ms)
+          },
+        }
       )
 
     checkNotLate()
