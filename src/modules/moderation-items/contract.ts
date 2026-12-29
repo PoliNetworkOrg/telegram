@@ -25,8 +25,13 @@ export type ItemOutcome =
 
 type Person = { id: number; name: string; username: string | null }
 
+/** A message in English; `from` is the language it was in, as a BCP 47 tag such as "fr" or "zh-Hans". */
+export type Translation = { text: string; from: string }
+
 export type ItemMessage = {
   text: string | null
+  /** Only for a reported message that needed one. */
+  translation?: Translation
   /** What it carries besides the text, e.g. "photo". */
   media: string | null
   sentAt: Date

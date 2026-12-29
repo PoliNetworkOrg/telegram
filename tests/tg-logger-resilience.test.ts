@@ -19,7 +19,12 @@ vi.hoisted(() => {
   process.env.OAUTH_BOT_PRIVATE_JWK = JSON.stringify({ alg: "EdDSA", kid: "test" })
 })
 
-vi.mock("@/backend", () => ({ serviceBackend: {}, backendAs: vi.fn(), backendFor: vi.fn() }))
+const translate = vi.hoisted(() => vi.fn())
+vi.mock("@/backend", () => ({
+  serviceBackend: { tg: { moderation: { translate: { mutate: translate } } } },
+  backendAs: vi.fn(),
+  backendFor: vi.fn(),
+}))
 
 vi.mock("@/lib/redis-fallback-adapter", () => ({
   RedisFallbackAdapter: class {
@@ -368,6 +373,45 @@ describe("TgLogger reports", () => {
     await expect(tgLogger.report(message, reporter)).resolves.toBe("ERROR")
     await expect(tgLogger.report(message, reporter)).resolves.toBe("SENT")
     await expect(tgLogger.report(message, reporter)).resolves.toBe("ALREADY_SENT")
+  })
+
+  const spanish = { ...message, text: "Hola a todos.\nEscríbeme" } as Message
+
+  it("shows a foreign message in English on the card and in the dashboard", async () => {
+    const translation = { text: "Hello everyone.\nWrite to me", from: "es" }
+    translate.mockResolvedValue({ translation })
+    openItem.mockClear()
+    const sendMessage = vi.fn().mockResolvedValue({ message_id: 71 })
+    const tgLogger = await logger(sendMessage)
+
+    await expect(tgLogger.report(spanish, reporter)).resolves.toBe("SENT")
+    expect(translate.mock.calls.at(-1)?.[0]).toEqual({ text: spanish.text })
+    expect(sendMessage.mock.calls[0][1]).toContain("*Translated from Spanish:*\n>Hello everyone\\.\n>Write to me")
+    expect(openItem).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ message: expect.objectContaining({ text: spanish.text, translation }) }),
+      { messageId: 71 }
+    )
+  })
+
+  it.each([
+    ["needs no translation", () => Promise.resolve({ translation: null })],
+    ["can't be translated", () => Promise.reject(new Error("backend down"))],
+  ])("sends the report as it is when the message %s", async (_, answer) => {
+    translate.mockImplementation(answer)
+    openItem.mockClear()
+    const sendMessage = vi.fn().mockResolvedValue({ message_id: 71 })
+    const tgLogger = await logger(sendMessage)
+
+    await expect(tgLogger.report(spanish, reporter)).resolves.toBe("SENT")
+    expect(sendMessage.mock.calls[0][1]).not.toContain("Translated")
+    expect(openItem.mock.calls[0][0]).not.toHaveProperty("message.translation")
+  })
+
+  it("asks for no translation of a message without text", async () => {
+    translate.mockClear()
+    const tgLogger = await logger(vi.fn().mockResolvedValue({ message_id: 71 }))
+    await expect(tgLogger.report(message, reporter)).resolves.toBe("SENT")
+    expect(translate).not.toHaveBeenCalled()
   })
 })
 

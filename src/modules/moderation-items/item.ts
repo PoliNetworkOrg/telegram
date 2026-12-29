@@ -1,7 +1,7 @@
 import type { Message, User } from "grammy/types"
 import { stripChatId } from "@/utils/chat"
 import { getText } from "@/utils/messages"
-import { ITEM_ACTIONS, type ItemAction, type ItemOutcome, type ModerationItem } from "./contract"
+import { ITEM_ACTIONS, type ItemAction, type ItemOutcome, type ModerationItem, type Translation } from "./contract"
 
 const DAY_MS = 24 * 60 * 60 * 1000
 /** As long as the buttons of a report work. */
@@ -49,17 +49,21 @@ const MEDIA = [
   "story",
 ] as const
 
-function messageOf(message: Message): ModerationItem["message"] {
+function messageOf(message: Message, translation?: Translation): ModerationItem["message"] {
   const { text } = getText(message)
   return {
     text: text === null ? null : cut(text, MAX_TEXT),
+    ...(translation === undefined ? {} : { translation }),
     media: MEDIA.find((kind) => kind in message) ?? null,
     sentAt: new Date(message.date * 1000),
     url: `https://t.me/c/${stripChatId(message.chat.id)}/${message.message_id}`,
   }
 }
 
-export function reportItem(id: string, report: { message: Message & { from: User }; reporter: User }): NewItem {
+export function reportItem(
+  id: string,
+  report: { message: Message & { from: User }; reporter: User; translation?: Translation }
+): NewItem {
   const now = Date.now()
   return {
     id,
@@ -69,7 +73,7 @@ export function reportItem(id: string, report: { message: Message & { from: User
     target: personOf(report.message.from),
     chat: chatOf(report.message.chat),
     reporter: personOf(report.reporter),
-    message: messageOf(report.message),
+    message: messageOf(report.message, report.translation),
     review: null,
   }
 }

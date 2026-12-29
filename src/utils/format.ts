@@ -48,6 +48,8 @@ type Formatters = {
   u: Formatter
   code: Formatter
   codeblock: Formatter
+  /** Whole lines only: put it alone in its string, with `sep: "\n"`. */
+  quote: Formatter
   spoiler: Formatter
   strikethrough: Formatter
   skip: Formatter
@@ -70,6 +72,10 @@ const formatters: Formatters = {
   spoiler: makeFormatter("||"),
   code: makeFormatter("`"),
   codeblock: makeFormatter("```\n"),
+  quote: (string, ...values) => {
+    const escaped = parseTemplateString(escapeMarkdownV2, string, ...values)
+    return `${BYPASS_ESCAPE}>${escaped.replace(/\r?\n/g, "\n>")}`
+  },
   skip: (str, ...val) => {
     const msg = `${BYPASS_ESCAPE}${parseTemplateString((s) => s, str, ...val)}`
     return msg

@@ -177,6 +177,10 @@ the admin dashboard, which can press the same buttons. `src/modules/moderation-i
 sealed in Redis, and sends its whole state to the backend's `tg.moderation.sync` whenever it changes. Updates wait in a
 queue that survives a restart, so a backend that is down, or does not know the procedure yet, only delays them.
 
+Before it posts a report, the bot asks the backend for the message in English (`tg.moderation.translate`), which answers
+only for one in neither Italian nor English. The translation shows on the card, also once it is resolved, and travels to
+the dashboard with the card's state. Without an answer within 5 seconds the report goes out without it.
+
 A button pressed in the dashboard arrives on the WebSocket as `pressModerationButton` and runs the button's own
 callback, as the moderator's Telegram account and in the same per-user queue as presses in Telegram: permissions,
 replies on the card and audit records are the same. Cards posted before this module existed work only in Telegram.

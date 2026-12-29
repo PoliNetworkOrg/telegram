@@ -82,6 +82,11 @@ describe("fmt: message format utility", () => {
     )
   })
 
+  it("quotes every line, whatever it contains", () => {
+    const msg = fmt(({ n, quote }) => [n`Before`, quote`${"one.\n>two\n\nthree"}`, n`After`], { sep: "\n" })
+    expect(msg).toBe("Before\n>one\\.\n>\\>two\n>\n>three\nAfter")
+  })
+
   it("message merge", () => {
     const r1 = fmt(({ b }) => b`bold thing`)
     const r2 = fmt(({ i }) => i`italic thing`)
