@@ -77,3 +77,18 @@ export function isFromPrivateChat(ctx: Context): boolean {
 export function isFromGroupChat(ctx: Context): boolean {
   return ctx.chat?.type === "group" || ctx.chat?.type === "supergroup"
 }
+
+/**
+ * The message that `msg` explicitly replies to, if any.
+ * In a forum topic, Telegram sets `reply_to_message` to the topic's creation message on every message that does not
+ * reply to another one: that is not a reply.
+ */
+export function explicitReply(msg: Message): Message["reply_to_message"] {
+  const repliedTo = msg.reply_to_message
+  return repliedTo?.forum_topic_created ? undefined : repliedTo
+}
+
+/** The link to a message of a supergroup, which only its members can open. */
+export function messageUrl(message: Pick<Message, "chat" | "message_id">): string {
+  return `https://t.me/c/${stripChatId(message.chat.id)}/${message.message_id}`
+}

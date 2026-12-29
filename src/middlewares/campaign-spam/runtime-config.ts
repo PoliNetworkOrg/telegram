@@ -4,7 +4,10 @@ import { createCampaignSpamConfig } from "./config"
 /** Feature invariants and reviewed indicators; protection is always active. */
 export const campaignSpamConfig = createCampaignSpamConfig({
   fingerprintSecret: env.BOT_TOKEN,
-  quarantineDuration: "10m",
+  quarantineDurations: {
+    high: { first: "6h", repeat: "2d" },
+    medium: { first: "15m", repeat: "2h" },
+  },
   burstWindowSeconds: 600,
   burstAuthorThreshold: 3,
   burstChatThreshold: 2,

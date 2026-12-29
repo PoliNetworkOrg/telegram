@@ -4,6 +4,7 @@ import ssdeep from "ssdeep.js"
 import { logger } from "@/logger"
 import { modules } from "@/modules"
 import { automaticModerator, Moderation } from "@/modules/moderation"
+import { writeAgainNotice } from "@/modules/moderation/restriction"
 import { measureForkDuration, type TelemetryContextFlavor, TrackedMiddleware } from "@/modules/telemetry"
 import { redis } from "@/redis"
 // import { defer } from "@/utils/deferred-middleware"
@@ -17,6 +18,16 @@ import { MessageUserStorage } from "../message-user-storage"
 // import { AIModeration } from "./ai-moderation"
 import { MULTI_CHAT_SPAM } from "./constants"
 import { checkForAllowedLinks } from "./functions"
+
+/**
+ * Adds a message to the recent ones of its author and renews their expiry, together: a connection lost in between would
+ * leave a list that never expires. Not a `multi()`, which waits for Redis to come back instead of failing at once.
+ */
+const REMEMBER_MESSAGE_SCRIPT = `
+local length = redis.call("rpush", KEYS[1], ARGV[1])
+redis.call("expire", KEYS[1], ARGV[2])
+return length
+`
 
 export type WhitelistType = {
   role: "creator" | "admin" | "user"
@@ -107,14 +118,16 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
 
   /**
    * Handles messages containing links.
-   * If a link is not allowed, mutes the user for 1 minute and deletes the message.
+   * If a link is not allowed, deletes the message and mutes the user for 1 minute, unless a stricter or longer
+   * restriction is in force.
    */
   private async linkHandler(ctx: Filter<ModerationContext<C>, LinkQuery>) {
     const message = ctx.msg
-    // extract all links from the message, might be inside entities, or inside the message text body
+    // extract all links from the message, might be inside entities, or inside the message text body.
+    // `url` entities are part of the text, but on their own they are read whole, as Telegram opens them
     const links = ctx
-      .entities("text_link")
-      .map((e) => e.url)
+      .entities(["text_link", "url"])
+      .map((e) => (e.type === "text_link" ? e.url : e.text))
       .concat([getText(message).text])
 
     const allowed = await checkForAllowedLinks(links)
@@ -156,7 +169,8 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
   }
 
   /**
-   * Handles messages sent to multiple chats with similar content.
+   * Handles messages sent to multiple chats with similar content: deletes them and mutes the user in each chat, unless a
+   * stricter or longer restriction is in force there.
    */
   private async multichatSpamHandler(ctx: Filter<ModerationContext<C>, "message:text" | "message:media">) {
     if (ctx.from.is_bot || ctx.whitelisted) return
@@ -165,12 +179,20 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
     if (text.length < MULTI_CHAT_SPAM.LENGTH_THR) return // skip because too short
     const key = `moderation:multichatspam:${ctx.from.id}` // the key is unique for each user
     const hash = ssdeep.digest(text) // hash to compute message similarity
-    const res = await redis.rPush(key, `${hash}|${ctx.chat.id}|${ctx.message.message_id}`) // push the message data to the redis list
-    await redis.expire(key, MULTI_CHAT_SPAM.EXPIRY) // seconds expiry, refreshed with each message
+    let range: string[] = []
+    try {
+      const length = await redis.eval(REMEMBER_MESSAGE_SCRIPT, {
+        keys: [key],
+        arguments: [`${hash}|${ctx.chat.id}|${ctx.message.message_id}`, String(MULTI_CHAT_SPAM.EXPIRY)],
+      })
+      // triggered when more than 3 messages have been sent within EXPIRY seconds of each other
+      if (Number(length) >= 3) range = await redis.lRange(key, 0, -2) // get all but the last
+    } catch (error) {
+      debouncedError(error, "Multichat spam check skipped, Redis is unavailable")
+      return
+    }
 
-    // triggered when more than 3 messages have been sent within EXPIRY seconds of each other
-    if (res >= 3) {
-      const range = await redis.lRange(key, 0, -2) // get all but the last
+    if (range.length > 0) {
       const similarMessages: Message[] = await Promise.all(
         range
           .map((r) => r.split("|"))
@@ -198,13 +220,15 @@ export class AutoModerationStack<C extends TelemetryContextFlavor<Context>> exte
         return
       }
 
+      const kept = res.value.kept.find(({ chatId }) => chatId === ctx.chat.id)
+      const writeAgain = writeAgainNotice(kept, "Try again in 5 minutes.")
       void ephemeral(
         ctx,
         fmt(
           ({ i, b, n }) => [
             i`Message for ${fmtUser(ctx.from)}.`,
             b`⚠️ Your message was detected as potential spam and has been deleted.`,
-            n`Please avoid sending similar messages to multiple groups/topics in a short period of time. Try again in 5 minutes.`,
+            n`Please avoid sending similar messages to multiple groups/topics in a short period of time.${writeAgain ? ` ${writeAgain}` : ""}`,
           ],
           { sep: "\n" }
         )

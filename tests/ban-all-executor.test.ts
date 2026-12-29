@@ -32,13 +32,13 @@ describe("BanAll executor", () => {
     expect(deleteAllLastMessages).toHaveBeenCalledWith(42, -1001)
   })
 
-  it("does not delete messages when unbanning", async () => {
+  it("unbans without removing current members or deleting messages", async () => {
     const api = createApi()
     const deleteAllLastMessages = vi.fn(async () => {})
 
     await executeBanAllJob(api, { name: "unban", data: { chatId: -1001, targetId: 42 } }, deleteAllLastMessages)
 
-    expect(api.unbanChatMember).toHaveBeenCalledWith(-1001, 42)
+    expect(api.unbanChatMember).toHaveBeenCalledWith(-1001, 42, { only_if_banned: true })
     expect(deleteAllLastMessages).not.toHaveBeenCalled()
   })
 

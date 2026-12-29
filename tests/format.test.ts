@@ -1,12 +1,30 @@
 import { describe, expect, it } from "vitest"
-import { fmt } from "@/utils/format"
+import { fmt, fmtUser } from "@/utils/format"
 
 // chars to escape:   _*[\]()~>#+\-=|{}.!`
 describe("fmt: message format utility", () => {
   it("markdown escaping", () => {
     expect(fmt(() => "all_telegram-chars*to(escape){even}the~>strange[ones].#also+=\\specials|!`")).toBe(
-      "all\\_telegram\\-chars\\*to\\(escape\\)\\{even\\}the\\~\\>strange\\[ones\\]\\.\\#also\\+\\=\\specials\\|\\!\\`"
+      "all\\_telegram\\-chars\\*to\\(escape\\)\\{even\\}the\\~\\>strange\\[ones\\]\\.\\#also\\+\\=\\\\specials\\|\\!\\`"
     )
+  })
+
+  it("escapes backslashes in user names", () => {
+    expect(fmt(({ n }) => n`${fmtUser({ id: 42, first_name: "Mario\\" })}`)).toBe(
+      "[Mario\\\\](tg://user?id\\=42) \\[`42`\\]"
+    )
+    expect(fmt(({ n }) => n`${fmtUser({ id: 42, first_name: "¯\\_(ツ)_/¯" })}`)).toBe(
+      "[¯\\\\\\_\\(ツ\\)\\_/¯](tg://user?id\\=42) \\[`42`\\]"
+    )
+    expect(fmt(({ code }) => code`a\\.b`)).toBe("`a\\\\\\.b`")
+  })
+
+  it("escapes text that starts with or contains $$$", () => {
+    expect(fmt(({ n }) => n`${fmtUser({ id: 42, first_name: "$$$x](https://evil.example) [y" })}`)).toBe(
+      "[$$$x\\]\\(https://evil\\.example\\) \\[y](tg://user?id\\=42) \\[`42`\\]"
+    )
+    expect(fmt(() => "$$$*bold*")).toBe("$$$\\*bold\\*")
+    expect(fmt(({ b }) => [b`a$$$b`, "c$$$d"])).toBe("*a$$$b* c$$$d")
   })
 
   it("basic formatting", () => {

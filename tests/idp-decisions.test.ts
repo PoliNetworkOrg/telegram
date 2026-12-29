@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { authorizeAction } from "@/access"
 import { PERMISSION } from "@/access/catalog"
-import { DENIED, hasPermission, idpDecision, NO_ACCESS } from "@/access/decision"
+import { DENIED, hasPermission, idpDecision, NO_ACCESS, UNAVAILABLE } from "@/access/decision"
 import type { Backend } from "@/backend"
 
 vi.mock("@/logger", () => ({ logger: { error: vi.fn() } }))
@@ -45,7 +45,8 @@ describe("IdP authorization", () => {
     })
     expect(
       await authorizeAction({ check: "command:/ban", actorId: 42, backend, required: [PERMISSION.moderate] })
-    ).toEqual(DENIED)
+    ).toEqual(UNAVAILABLE)
+    expect(UNAVAILABLE.allowed).toBe(false)
   })
 
   it("the actor's resolved permissions authorize the action", async () => {

@@ -1,22 +1,24 @@
 import type { ConversationData, VersionedState } from "@grammyjs/conversations"
 import { Point } from "@influxdata/influxdb-client"
-import { type CommandScopedContext, ManagedCommands } from "@/lib/managed-commands"
+import { type CommandScopedContext, ManagedCommands, type StoredCommandsMenu } from "@/lib/managed-commands"
 import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
 import { modules } from "@/modules"
 import type { TelemetryContextFlavor } from "@/modules/telemetry"
+import { toExceptionLog } from "@/modules/tg-logger/types"
 import { redis } from "@/redis"
 import { fmt } from "@/utils/format"
 import { ephemeral } from "@/utils/messages"
 import type { Context } from "@/utils/types"
 import { printCtxFrom } from "@/utils/users"
-import { authorizeCommand, type CommandAccess } from "./access"
+import { authorizeCommand, type CommandAccess, isOpenToGroupAdmins } from "./access"
 import { invite } from "./invite"
 import { management } from "./management"
 import { moderation } from "./moderation"
 import { pin } from "./pin"
 import { report } from "./report"
 import { search } from "./search"
+import { testrich } from "./test/rich"
 
 const adapter = new RedisFallbackAdapter<VersionedState<ConversationData>>({
   redis,
@@ -24,10 +26,25 @@ const adapter = new RedisFallbackAdapter<VersionedState<ConversationData>>({
   logger,
 })
 
+const menuStorage = new RedisFallbackAdapter<StoredCommandsMenu>({
+  redis,
+  prefix: "managed-commands:menus",
+  // a missing entry is taken as the default menu: a custom one must never be forgotten, or it could not be removed
+  requireRedisForRead: true,
+  ttl: ({ commands }) => (commands ? Number.POSITIVE_INFINITY : 60 * 60 * 24 * 30),
+  logger,
+})
+
 type ConversationContext = TelemetryContextFlavor<CommandScopedContext>
 
 export const commands = new ManagedCommands<Context, ConversationContext, CommandAccess>({
   adapter,
+  menus: {
+    storage: menuStorage,
+    refreshAfterMs: 60 * 60 * 1000,
+    isOpenToGroupAdmins,
+    onError: (error) => logger.warn({ error }, "[ManagedCommands] could not update the commands menu"),
+  },
   plugins: [
     (ctx, next) => {
       ctx.point = new Point("command_execution")
@@ -80,7 +97,7 @@ export const commands = new ManagedCommands<Context, ConversationContext, Comman
       logger.error({ error }, `[ManagedCommands] Error in handler for command '/${command.trigger}'`)
       await modules
         .get("tgLogger")
-        .exception({ type: "UNKNOWN", error }, "managedCommands.handlerError() -- command handler")
+        .exception(toExceptionLog(error), "managedCommands.handlerError() -- command handler")
         .catch(() => {})
       // TODO: we should figure out what to tell the user, maybe if we have some telemetry we can produce an error report id here?
       await context.reply(`An error occurred: ${String(error)}`).catch(() => {})
@@ -132,4 +149,4 @@ export const commands = new ManagedCommands<Context, ConversationContext, Comman
       )
     },
   })
-  .withCollection(report, search, management, moderation, pin, invite)
+  .withCollection(report, search, management, moderation, pin, invite, testrich)

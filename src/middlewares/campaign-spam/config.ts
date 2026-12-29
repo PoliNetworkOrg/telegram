@@ -10,10 +10,12 @@ import {
   handleFingerprint,
   normalizeCampaignText,
 } from "./classifier"
+import type { CampaignMessageSuspicion } from "./suspicion"
 
 export type CampaignSpamConfig = {
   fingerprintSecret: CampaignFingerprintSecret
-  quarantineDuration: string
+  /** Mute durations; `repeat` applies when an account offends again while its review is still undecided. */
+  quarantineDurations: Readonly<Record<CampaignMessageSuspicion, { first: string; repeat: string }>>
   burstWindowSeconds: number
   burstAuthorThreshold: number
   burstChatThreshold: number
@@ -87,8 +89,14 @@ export function createCampaignSpamConfig(input: CampaignSpamConfigInput): Campai
       throw new TypeError(`${name} must be a safe integer of at least ${minimums[name]}`)
     }
   }
-  if (!isTemporaryTelegramRestrictionDuration(input.quarantineDuration)) {
-    throw new TypeError("quarantineDuration must be at least 30 seconds and less than 366 days")
+  for (const [suspicion, durations] of Object.entries(input.quarantineDurations)) {
+    for (const name of ["first", "repeat"] as const) {
+      if (!isTemporaryTelegramRestrictionDuration(durations[name])) {
+        throw new TypeError(
+          `quarantineDurations.${suspicion}.${name} must be at least 30 seconds and less than 366 days`
+        )
+      }
+    }
   }
   if (input.pendingMemberSeconds > TELEGRAM_MAX_TEMPORARY_RESTRICTION_SECONDS) {
     throw new TypeError("pendingMemberSeconds must be less than 366 days")
@@ -108,7 +116,7 @@ export function createCampaignSpamConfig(input: CampaignSpamConfigInput): Campai
 
   return {
     fingerprintSecret,
-    quarantineDuration: input.quarantineDuration,
+    quarantineDurations: input.quarantineDurations,
     burstWindowSeconds: input.burstWindowSeconds,
     burstAuthorThreshold: input.burstAuthorThreshold,
     burstChatThreshold: input.burstChatThreshold,

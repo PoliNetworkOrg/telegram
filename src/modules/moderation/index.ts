@@ -1,6 +1,6 @@
 import { Composer, type Context, type MiddlewareObj } from "grammy"
-import type { Chat, ChatMember, Message, User } from "grammy/types"
-import { err, ok, type Result } from "neverthrow"
+import type { Chat, ChatMember, ChatPermissions, Message, User } from "grammy/types"
+import { err, ok, Result } from "neverthrow"
 import type { Decision } from "@/access/decision"
 import { serviceBackend } from "@/backend"
 import { logger } from "@/logger"
@@ -10,11 +10,14 @@ import { type Duration, duration } from "@/utils/duration"
 import { fmt, fmtUser } from "@/utils/format"
 import { modules } from ".."
 import type { AuditType } from "../audit"
+import { bannedUntil, changeMember, readMember } from "./member-status"
+import { type AutomaticMute, type AutomaticMuteOptions, type KeptRestriction, muteAutomatically } from "./restriction"
 import type {
   DeleteMessagesError,
   ModerationAction,
   ModerationError,
   ModerationErrorCode,
+  ModerationSuccess,
   Moderator,
   PreDeleteResult,
 } from "./types"
@@ -22,6 +25,10 @@ import type {
 // Telegram does not allow bots to delete messages older than 48 hours, even as admins:
 // https://core.telegram.org/bots/api#deletemessage
 const DELETE_MAX_AGE_S = 48 * 60 * 60
+
+/** What an automatic mute did differently from what was asked. */
+type Performed = { kept?: KeptRestriction[]; duration?: Duration }
+type PerformResult = Result<Performed, Extract<ModerationErrorCode, "ALREADY_BANNED" | "PERFORM_ERROR">>
 
 /** A person moderating through a command or menu that `decision` allowed. */
 export function moderatorFor(user: User, decision: Decision): Moderator {
@@ -70,6 +77,13 @@ const MAP_ACTIONS: Record<
   UNBAN_ALL: "unban_all",
 }
 
+/** The messages go before the action is performed, and an automatic mute may turn out not to be needed. */
+function deletionReason(p: ModerationAction): string {
+  const reason = "reason" in p ? p.reason : undefined
+  if (p.action === "MUTE" && p.basis === "automatic") return reason ?? "Automatic moderation"
+  return `${p.action}${reason ? ` -- ${reason}` : ""}`
+}
+
 class ModerationClass<C extends Context> implements MiddlewareObj<C> {
   private composer = new Composer<C>()
   private static instance: ModerationClass<Context> | null = null
@@ -113,32 +127,43 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     })
   }
 
-  private getModerationError(p: ModerationAction, code: ModerationErrorCode): ModerationError {
+  private getModerationError(p: ModerationAction, code: ModerationErrorCode, messagesDeleted = false): ModerationError {
     // biome-ignore lint/nursery/noUnnecessaryConditions: lying
     switch (code) {
       case "CANNOT_MOD_BOT":
         return {
           code,
+          messagesDeleted,
           fmtError: fmt(({ b }) => b`@${p.from.username} you cannot moderate the bot!`),
           strError: "You cannot moderate the bot",
         }
       case "CANNOT_MOD_YOURSELF":
         return {
           code,
+          messagesDeleted,
           fmtError: fmt(({ b }) => b`@${p.from.username} you cannot moderate yourself (smh)`),
           strError: "You cannot moderate yourself",
         }
       case "CANNOT_MOD_GROUPADMIN":
         return {
           code,
+          messagesDeleted,
           fmtError: fmt(
             ({ b }) => b`@${p.from.username} the user ${fmtUser(p.target)} is a group admin and cannot be moderated`
           ),
           strError: "You cannot moderate a group admin",
         }
+      case "ALREADY_BANNED":
+        return {
+          code,
+          messagesDeleted,
+          fmtError: fmt(({ n }) => n`${fmtUser(p.target)} is already banned or kicked from this group: that stays.`),
+          strError: "The user is already banned or kicked from this group: that stays",
+        }
       case "PERFORM_ERROR":
         return {
           code,
+          messagesDeleted,
           fmtError: fmt(() => "TG: Cannot perform the moderation action"),
           strError: "There was an error performing the moderation action",
         }
@@ -149,7 +174,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     if (p.target.id === p.from.id) return err("CANNOT_MOD_YOURSELF")
     if (p.target.id === modules.shared.botInfo.id) return err("CANNOT_MOD_BOT")
 
-    const chatMember = await modules.shared.api.getChatMember(p.chat.id, p.target.id).catch(() => null)
+    const chatMember = await readMember(modules.shared.api, p.chat.id, p.target.id).catch(() => null)
     if (chatMember?.status === "administrator" || chatMember?.status === "creator") return err("CANNOT_MOD_GROUPADMIN")
 
     return ok()
@@ -157,6 +182,8 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
 
   private async audit(p: ModerationAction) {
     if (p.action === "SILENT" || p.action === "MULTI_CHAT_SPAM") return
+    // Nothing changed for the target: what stays in force has its own record.
+    if (p.kept?.length) return
 
     await modules.get("audit").record({
       type: MAP_ACTIONS[p.action],
@@ -218,51 +245,107 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     }
   }
 
-  private async perform(p: ModerationAction) {
+  /**
+   * Applies a kick or a change of permissions, unless it would lift or shorten a ban: Telegram replaces the status of
+   * the user with the last one it gets, but the strongest action must win (ban > kick > mute).
+   *
+   * @param endsAt when the new action stops keeping the user out of the chat, in Unix time
+   */
+  private async performUnlessBanned(
+    chatId: number,
+    userId: number,
+    endsAt: number,
+    action: () => Promise<true>
+  ): Promise<PerformResult> {
+    try {
+      return await changeMember(chatId, userId, async () => {
+        const banEnd = await bannedUntil(modules.shared.api, chatId, userId)
+        if (banEnd !== null && banEnd > endsAt) return err("ALREADY_BANNED")
+        await action()
+        return ok({})
+      })
+    } catch {
+      return err("PERFORM_ERROR")
+    }
+  }
+
+  private async restrict(
+    chatId: number,
+    userId: number,
+    permissions: ChatPermissions,
+    until_date?: number
+  ): Promise<PerformResult> {
+    return await this.performUnlessBanned(chatId, userId, Date.now() / 1000, () =>
+      modules.shared.api.restrictChatMember(chatId, userId, permissions, { until_date })
+    )
+  }
+
+  /** The bot muting on its own: keeps what is in force when it is stricter or lasts longer. */
+  private async automaticMute(
+    chatId: number,
+    p: Extract<ModerationAction, { action: "MUTE" | "MULTI_CHAT_SPAM" }>
+  ): Promise<Result<AutomaticMute, "PERFORM_ERROR">> {
+    try {
+      const isOwnHold = p.action === "MUTE" ? p.isOwnHold : undefined
+      return ok(
+        await muteAutomatically(modules.shared.api, chatId, p.target.id, p.duration?.timestamp_s, { isOwnHold })
+      )
+    } catch (error) {
+      logger.warn({ error, chatId, userId: p.target.id }, "[Moderation] automatic mute not applied")
+      return err("PERFORM_ERROR")
+    }
+  }
+
+  private async perform(p: ModerationAction): Promise<PerformResult> {
+    const { api } = modules.shared
     switch (p.action) {
       case "SILENT":
-        return true
-      case "KICK":
-        return modules.shared.api
-          .banChatMember(p.chat.id, p.target.id, {
-            until_date: Date.now() / 1000 + duration.values.m,
-            revoke_messages: true,
-          })
-          .catch(() => false)
+        return ok({})
+      case "KICK": {
+        const until_date = Date.now() / 1000 + duration.values.m
+        return await this.performUnlessBanned(p.chat.id, p.target.id, until_date, () =>
+          api.banChatMember(p.chat.id, p.target.id, { until_date, revoke_messages: true })
+        )
+      }
       case "BAN": {
         const [success] = await Promise.all([
-          modules.shared.api
-            .banChatMember(p.chat.id, p.target.id, { until_date: p.duration?.timestamp_s })
-            .catch(() => false),
+          changeMember(p.chat.id, p.target.id, () =>
+            api.banChatMember(p.chat.id, p.target.id, { until_date: p.duration?.timestamp_s })
+          ).catch(() => false),
           this.deleteAllLastMessages(p.target.id, p.chat.id),
         ])
-        return success
+        return success ? ok({}) : err("PERFORM_ERROR")
       }
 
-      case "UNBAN":
-        return modules.shared.api.unbanChatMember(p.chat.id, p.target.id, { only_if_banned: true }).catch(() => false)
-      case "MUTE":
-        return modules.shared.api
-          .restrictChatMember(p.chat.id, p.target.id, RestrictPermissions.mute, {
-            until_date: p.duration?.timestamp_s,
-          })
-          .catch(() => false)
+      case "UNBAN": {
+        const success = await changeMember(p.chat.id, p.target.id, () =>
+          api.unbanChatMember(p.chat.id, p.target.id, { only_if_banned: true })
+        ).catch(() => false)
+        return success ? ok({}) : err("PERFORM_ERROR")
+      }
+      case "MUTE": {
+        if (p.basis === "automatic") {
+          const mute = await this.automaticMute(p.chat.id, p)
+          if (mute.isErr()) return err(mute.error)
+          const { kept, until } = mute.value
+          if (kept) return kept.kind === "ban" ? err("ALREADY_BANNED") : ok({ kept: [kept] })
+          if (until === p.duration?.timestamp_s) return ok({})
+          return ok({ duration: until === undefined ? undefined : duration.fromUntilDate(until) })
+        }
+        return await this.restrict(p.chat.id, p.target.id, RestrictPermissions.mute, p.duration?.timestamp_s)
+      }
       case "UNMUTE":
-        return modules.shared.api
-          .restrictChatMember(p.chat.id, p.target.id, RestrictPermissions.unmute)
-          .catch(() => false)
-      case "MULTI_CHAT_SPAM":
-        return Promise.all(
+        return await this.restrict(p.chat.id, p.target.id, RestrictPermissions.unmute)
+      case "MULTI_CHAT_SPAM": {
+        const results = await Promise.all(
           groupMessagesByChat(p.messages)
             .keys()
-            .map((chatId) =>
-              modules.shared.api
-                .restrictChatMember(chatId, p.target.id, RestrictPermissions.mute, {
-                  until_date: p.duration.timestamp_s,
-                })
-                .catch(() => false)
-            )
-        ).then((res) => res.every((r) => r))
+            .map((chatId) => this.automaticMute(chatId, p))
+        )
+        return Result.combine(results).map((mutes) => ({
+          kept: mutes.flatMap(({ kept }) => kept ?? []),
+        }))
+      }
     }
   }
 
@@ -339,24 +422,26 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     return ok(preRes)
   }
 
-  private async moderate(p: ModerationAction, messagesToDelete?: Message[]): Promise<Result<void, ModerationError>> {
+  private async moderate(
+    p: ModerationAction,
+    messagesToDelete?: Message[]
+  ): Promise<Result<ModerationSuccess, ModerationError>> {
     const check = await this.checkTargetValid(p)
     if (check.isErr()) return err(this.getModerationError(p, check.error))
 
     const preDeleteRes =
-      messagesToDelete !== undefined
-        ? await this.deleteMessages(
-            messagesToDelete,
-            p.from,
-            `${p.action}${"reason" in p && p.reason ? ` -- ${p.reason}` : ""}`
-          )
-        : ok(null)
+      messagesToDelete !== undefined ? await this.deleteMessages(messagesToDelete, p.from, deletionReason(p)) : ok(null)
 
-    const performOk = await this.perform(p)
-    if (!performOk) return err(this.getModerationError(p, "PERFORM_ERROR")) // TODO: make the perform output a Result
+    const deleted = preDeleteRes.unwrapOr(null)
+    const messagesDeleted = deleted !== null
 
-    await this.post(p, preDeleteRes.unwrapOr(null))
-    return ok()
+    const performed = await this.perform(p)
+    if (performed.isErr()) return err(this.getModerationError(p, performed.error, messagesDeleted))
+
+    const { kept = [] } = performed.value
+    const done: ModerationAction = { ...p, ...performed.value, kept }
+    await this.post(done, deleted)
+    return ok({ messagesDeleted, kept, duration: "duration" in done ? done.duration : undefined })
   }
 
   public async ban(
@@ -365,8 +450,9 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     moderator: Moderator,
     duration: Duration | null,
     messagesToDelete?: Message[],
-    reason?: string
-  ): Promise<Result<void, ModerationError>> {
+    reason?: string,
+    options: { notifyInChat?: boolean } = {}
+  ): Promise<Result<ModerationSuccess, ModerationError>> {
     return await this.moderate(
       {
         action: "BAN",
@@ -376,23 +462,33 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
         chat,
         duration: duration ?? undefined,
         reason,
+        notifyInChat: options.notifyInChat,
       },
       messagesToDelete
     )
   }
 
-  public async unban(target: User, chat: Chat, moderator: Moderator): Promise<Result<void, ModerationError>> {
+  public async unban(
+    target: User,
+    chat: Chat,
+    moderator: Moderator
+  ): Promise<Result<ModerationSuccess, ModerationError>> {
     return await this.moderate({ action: "UNBAN", from: moderator.user, basis: moderator.basis, target, chat })
   }
 
+  /**
+   * Mutes a user. The mute of a person replaces any restriction in force, an automatic one keeps it when it is stricter
+   * or lasts longer: see `kept` in the result.
+   */
   public async mute(
     target: User,
     chat: Chat,
     moderator: Moderator,
     duration: Duration | null,
     messagesToDelete?: Message[],
-    reason?: string
-  ): Promise<Result<void, ModerationError>> {
+    reason?: string,
+    options: AutomaticMuteOptions = {}
+  ): Promise<Result<ModerationSuccess, ModerationError>> {
     return await this.moderate(
       {
         action: "MUTE",
@@ -402,12 +498,17 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
         chat,
         duration: duration ?? undefined,
         reason,
+        isOwnHold: options.isOwnHold,
       },
       messagesToDelete
     )
   }
 
-  public async unmute(target: User, chat: Chat, moderator: Moderator): Promise<Result<void, ModerationError>> {
+  public async unmute(
+    target: User,
+    chat: Chat,
+    moderator: Moderator
+  ): Promise<Result<ModerationSuccess, ModerationError>> {
     return await this.moderate({ action: "UNMUTE", from: moderator.user, basis: moderator.basis, target, chat })
   }
 
@@ -417,7 +518,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     moderator: Moderator,
     messagesToDelete?: Message[],
     reason?: string
-  ): Promise<Result<void, ModerationError>> {
+  ): Promise<Result<ModerationSuccess, ModerationError>> {
     return await this.moderate(
       { action: "KICK", from: moderator.user, basis: moderator.basis, target, chat, reason },
       messagesToDelete
@@ -428,7 +529,7 @@ class ModerationClass<C extends Context> implements MiddlewareObj<C> {
     target: User,
     messagesToDelete: Message[],
     duration: Duration
-  ): Promise<Result<void, ModerationError>> {
+  ): Promise<Result<ModerationSuccess, ModerationError>> {
     if (messagesToDelete.length === 0)
       throw new Error("[Moderation:multiChatSpam] passed an empty messagesToDelete array")
 

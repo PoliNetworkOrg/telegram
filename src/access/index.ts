@@ -1,7 +1,7 @@
 import type { Backend } from "@/backend"
 import { logger } from "@/logger"
 import type { Permission } from "./catalog"
-import { type AccessEntry, DENIED, type Decision, idpDecision, NO_ACCESS } from "./decision"
+import { type AccessEntry, type Decision, idpDecision, NO_ACCESS, UNAVAILABLE } from "./decision"
 
 export { PERMISSION, type Permission } from "./catalog"
 export * from "./decision"
@@ -23,7 +23,7 @@ export async function resolveOne(backend: Backend, telegramId: number): Promise<
 
 /**
  * Whether a person may run a command or press a button (RFC v3 §10.2). An unavailable decision
- * denies.
+ * denies, marked as `unavailable`.
  */
 export async function authorizeAction(options: {
   check: string
@@ -34,14 +34,16 @@ export async function authorizeAction(options: {
   required: readonly Permission[]
   /** Set only where the chat's native admins may act too (RFC v3 §4 decision 2). */
   isChatAdmin?: () => Promise<boolean>
+  /** The person's access, if already looked up; otherwise it is resolved through `backend`. */
+  actor?: () => Promise<AccessEntry>
 }): Promise<Decision> {
   return idpDecision({
     required: options.required,
-    actor: () => resolveOne(options.backend, options.actorId),
+    actor: options.actor ?? (() => resolveOne(options.backend, options.actorId)),
     isChatAdmin: options.isChatAdmin,
   }).catch((error: unknown) => {
     const { check, actorId, chatId } = options
     logger.error({ error, check, actorId, chatId }, "[ACCESS] IdP decision unavailable, denied")
-    return DENIED
+    return UNAVAILABLE
   })
 }

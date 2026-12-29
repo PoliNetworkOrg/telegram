@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto"
 import type { Chat, User } from "grammy/types"
 
 /**
@@ -6,24 +7,26 @@ import type { Chat, User } from "grammy/types"
  * the markdown characters (*, _, `, etc.) that were intentionally
  * added by the formatter functions (b, i, code, etc.).
  * It is removed in the final step of the `format` function.
- * Ensure this value does not contain any MarkdownV2 reserved characters.
+ * It is random per process, so text from users cannot contain it, and it is hex,
+ * so it has no MarkdownV2 reserved characters.
+ * Never store or send the output of a bare formatter: only `fmt` removes the marker.
  */
-const BYPASS_ESCAPE = "$$$"
+const BYPASS_ESCAPE = randomBytes(16).toString("hex")
 
 /**
  * Escapes characters that have special meaning in Telegram's MarkdownV2.
- * Characters: _ * ` [ ] ( ) ~ > # + - = | { } . !
+ * Characters: \ _ * ` [ ] ( ) ~ > # + - = | { } . !
  * Note: Backtick ` needs careful handling in regex.
  * @param text The text to escape.
  * @returns The escaped text.
  */
 export function escapeMarkdownV2(text: string): string {
   // Match any character that needs escaping in MarkdownV2
-  // The characters are: _ * ` [ ] ( ) ~ > # + - = | { } . !
+  // The characters are: \ _ * ` [ ] ( ) ~ > # + - = | { } . !
   // We need to escape the backslash itself in the regex string,
   // and some characters within the character set [] like ] -
   if (text.startsWith(BYPASS_ESCAPE)) return text
-  const escapeCharsRegex = /[_*[\]()~>#+\-=|{}.!``]/g
+  const escapeCharsRegex = /[\\_*[\]()~>#+\-=|{}.!`]/g
   return text.replace(escapeCharsRegex, "\\$&")
 }
 
@@ -151,6 +154,11 @@ export function fmtUser(
 export function fmtChat(chat: Chat, inviteLink?: string): string {
   if (!chat.title && !inviteLink) return formatters.n`${formatters.i`[no-name]`} [${formatters.code`${chat.id}`}]`
   return formatters.n`${inviteLink && chat.title ? formatters.link(chat.title, inviteLink) : chat.title} [${formatters.code`${chat.id}`}]`
+}
+
+/** A chat that writes in a group. Its title is in code, so that Telegram does not make a link of what it contains. */
+export function fmtSenderChat(chat: Chat): string {
+  return formatters.n`${formatters.code`${chat.title ?? "[no-name]"}`} [${formatters.code`${chat.id}`}]`
 }
 
 export function fmtDate(date: Date): string {

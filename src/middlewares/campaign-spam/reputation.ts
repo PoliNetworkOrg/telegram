@@ -1,19 +1,26 @@
 import { randomBytes } from "node:crypto"
 import type { User } from "grammy/types"
+import { wait } from "@/utils/wait"
 import type { CampaignMessageSignals, CampaignReputationSnapshot } from "./classifier"
 import {
   campaignIndicatorHash,
   EMPTY_CAMPAIGN_REPUTATION,
   isCampaignCandidate,
+  isDistinctiveProfileName,
   isRiskyCampaignProfile,
   profileFingerprint,
 } from "./classifier"
 import type { CampaignSpamConfig } from "./config"
+import type { CampaignMessageSuspicion } from "./suspicion"
 
 export const CAMPAIGN_REPUTATION_KEY_PREFIX = "moderation:campaign:v2"
 export const CAMPAIGN_REVIEW_RETENTION_SECONDS = 365 * 86_400
 const BAN_ALL_IDEMPOTENCY_RETENTION_SECONDS = 30 * 86_400
-const OPERATION_LEASE_SECONDS = 300
+/** Renewed every third of this while the operation runs, so it only limits how long a stopped process holds it. */
+const OPERATION_LEASE_SECONDS = 60
+/** Long enough for a decision or an admission in progress. The updates of the chat wait too, so it must stay short. */
+const ACTOR_OPERATION_WAIT_MS = 10_000
+const ACTOR_OPERATION_RETRY_MS = 250
 const RELEASE_LEASE_SCRIPT = `
 if redis.call("get", KEYS[1]) == ARGV[1] then
   return redis.call("del", KEYS[1])
@@ -35,6 +42,22 @@ if redis.call("get", KEYS[1]) == ARGV[1] then
     redis.call("set", KEYS[2], "1")
   end
   redis.call("del", KEYS[1])
+  return 1
+end
+return 0
+`
+// The review pointer and its attempts change together, so a failure in between cannot leave them disagreeing.
+const MARK_CURRENT_REVIEW_SCRIPT = `
+-- campaign-mark-current-review
+redis.call("set", KEYS[1], ARGV[1], "EX", ARGV[3])
+redis.call("set", KEYS[2], ARGV[2], "EX", ARGV[3])
+return 1
+`
+const CLEAR_CURRENT_REVIEW_SCRIPT = `
+-- campaign-clear-current-review
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  redis.call("del", KEYS[1])
+  redis.call("del", KEYS[2])
   return 1
 end
 return 0
@@ -93,7 +116,7 @@ local signatures = redis.call("smembers", KEYS[5])
 local profiles = redis.call("smembers", KEYS[6])
 redis.call("del", KEYS[1])
 redis.call("del", KEYS[2])
-redis.call("set", KEYS[3], "1", "EX", retention)
+redis.call("set", KEYS[3], ARGV[6], "EX", retention)
 redis.call("del", KEYS[4])
 redis.call("del", KEYS[7])
 for _, storedProfile in ipairs(profiles) do
@@ -118,7 +141,11 @@ return 1
 
 export type CampaignRedis = {
   get(key: string): Promise<string | null>
-  set(key: string, value: string, options?: { EX?: number; NX?: boolean }): Promise<string | null>
+  set(
+    key: string,
+    value: string,
+    options?: { EX?: number; KEEPTTL?: boolean; NX?: boolean; XX?: boolean }
+  ): Promise<string | null>
   del(key: string): Promise<number>
   exists(key: string): Promise<number>
   sAdd(key: string, member: string): Promise<number>
@@ -135,8 +162,36 @@ export type CampaignBanAllClaim =
   | { status: "completed" }
   | { status: "claimed"; token: string; idempotencyKey: string }
 
+/** The undecided review of one account in one chat, used to group its repeated attempts. */
+export type CampaignOpenReview = {
+  /** Null when no card was ever delivered, so that nobody can decide on the review yet. */
+  cardMessageId: number | null
+  /** Suspicious messages so far: zero while the review is only about the join. */
+  attempts: number
+  firstAttemptAt: number
+  /** The highest level a message reached so far; absent for joins and on reviews opened before levels were stored. */
+  suspicion?: CampaignMessageSuspicion
+  /** When the mute of the last attempt was in force; absent for joins and on reviews opened by older versions. */
+  mutedAt?: number
+  /** Whether the card of the last attempt could not be delivered, so that `cardMessageId` is an earlier one or null. */
+  isCardMissing?: boolean
+}
+
 export type CampaignReleaseResult = "released" | "stale" | "not_released"
-export type CampaignPendingState = "first_post" | "review"
+/**
+ * `unrestricted` and `first_post` mark members whose first message is still to be checked. The guard does not restrict
+ * the first; the second comes from older versions, which held them text-only. Those versions read any marker they do not
+ * know as `first_post`. `review` is read-only
+ * and `supervised` text-only until the first suspicious message, whose mute takes over; both states last until a
+ * moderator decides.
+ */
+export type CampaignPendingState = "unrestricted" | "first_post" | "review" | "supervised"
+
+function serializeOpenReview(review: CampaignOpenReview): string {
+  const { cardMessageId, attempts, firstAttemptAt, suspicion, mutedAt, isCardMissing } = review
+  const card = cardMessageId ?? 0 // which older versions read as no open review
+  return [card, attempts, firstAttemptAt, suspicion ?? "", mutedAt ?? "", isCardMissing ? 1 : ""].join(":")
+}
 
 export class CampaignActorOperationBusyError extends Error {
   constructor() {
@@ -147,7 +202,7 @@ export class CampaignActorOperationBusyError extends Error {
 
 /** Allows automatic release only for an ordinary admission's first new message. */
 export function shouldAutoReleasePendingMember(state: CampaignPendingState | null, isNewMessage: boolean): boolean {
-  return state === "first_post" && isNewMessage
+  return (state === "unrestricted" || state === "first_post") && isNewMessage
 }
 
 export type CampaignActor = {
@@ -172,8 +227,19 @@ export type CampaignConfirmationSignals = Pick<CampaignMessageSignals, "signatur
 export type CampaignActorMutations = {
   assertOwned(): Promise<void>
   clearCurrentReview(chatId: number, reviewId: string): Promise<void>
+  /** Whether some card can still be decided, including those of versions that stored no open review. */
+  hasCurrentReview(chatId: number): Promise<boolean>
   isCurrentReview(chatId: number, reviewId: string): Promise<boolean>
-  markCurrentReview(chatId: number, reviewId: string): Promise<void>
+  isDenied(): Promise<boolean>
+  /** Updates what the undecided review groups, leaving its card and its lifetime as they are. */
+  updateOpenReview(chatId: number, openReview: CampaignOpenReview): Promise<void>
+  /** Makes a review the only decidable one, together with the attempts it groups when it has any. */
+  markCurrentReview(chatId: number, reviewId: string, openReview?: CampaignOpenReview): Promise<void>
+  openReview(chatId: number): Promise<CampaignOpenReview | null>
+  /** Keeps the attempts of a review whose first card could not be delivered, without making any card decidable. */
+  openReviewWithoutCard(chatId: number, openReview: Omit<CampaignOpenReview, "cardMessageId">): Promise<void>
+  /** When a moderator released the account, unless it was confirmed since. Releases of older versions give 1. */
+  releasedAt(): Promise<number | null>
   recordConfirmed(signals: CampaignConfirmationSignals): Promise<void>
   recordDeniedActor(): Promise<void>
 }
@@ -233,6 +299,11 @@ export class CampaignReputation {
     return this.key("current-review", `${this.chatFingerprint(chatId)}:${this.userFingerprint(actorId)}`)
   }
 
+  /** Builds the per-chat key grouping repeated attempts under one undecided review. */
+  private openReviewKey(chatId: number, actorId: number): string {
+    return this.key("open-review", `${this.chatFingerprint(chatId)}:${this.userFingerprint(actorId)}`)
+  }
+
   /** Protects a random review ID before storing it as current-review state. */
   private reviewFingerprint(reviewId: string): string {
     return campaignIndicatorHash("review_id", reviewId, this.config.fingerprintSecret)
@@ -262,10 +333,8 @@ export class CampaignReputation {
                 this.stopLeaseHeartbeat(token)
               }
             })
-            .catch(() => {
-              state.lost = true
-              this.stopLeaseHeartbeat(token)
-            })
+            // The lease may still be there: the next renewal finds out.
+            .catch(() => {})
             .finally(() => {
               state.renewing = false
             })
@@ -322,10 +391,16 @@ export class CampaignReputation {
 
   private async withActorMutation<T>(
     actorId: number,
-    operation: (assertOwned: () => Promise<void>) => Promise<T>
+    operation: (assertOwned: () => Promise<void>) => Promise<T>,
+    waitMs = 0
   ): Promise<T> {
     const key = this.userKey("actor-operation", actorId)
-    const token = await this.claimLease(key)
+    const deadline = Date.now() + waitMs
+    let token = await this.claimLease(key)
+    while (!token && Date.now() < deadline) {
+      await wait(ACTOR_OPERATION_RETRY_MS)
+      token = await this.claimLease(key)
+    }
     if (!token) throw new CampaignActorOperationBusyError()
     try {
       const assertOwned = () => this.assertLeaseOwned(key, token)
@@ -507,12 +582,25 @@ export class CampaignReputation {
       distinctChats,
       slowDistinctAuthors,
       slowDistinctChats,
+      joinedAt: Number.isFinite(joinedAtMs) ? joinedAtMs : null,
     }
   }
 
   /** Returns only static indicators when Redis is unavailable. */
   configuredOnly(signals: CampaignMessageSignals, actorId: number): CampaignReputationSnapshot {
     return this.configuredSnapshot(signals, actorId)
+  }
+
+  /** Counts the instant replies an account sent within the freshness window, this one included. */
+  async recordInstantReply(actorId: number, chatId: number, messageId: number): Promise<number> {
+    const key = this.userKey("instant-replies", actorId)
+    const observedAt = this.now()
+    await this.client.zAdd(key, { score: observedAt, value: `${this.chatFingerprint(chatId)}:${messageId}` })
+    await Promise.all([
+      this.client.zRemRangeByScore(key, 0, observedAt - this.config.freshWindowSeconds * 1000),
+      this.client.expire(key, this.config.freshWindowSeconds),
+    ])
+    return this.client.zCard(key)
   }
 
   /** Marks an account as fresh for the configured first-post window. */
@@ -530,25 +618,61 @@ export class CampaignReputation {
     })
   }
 
-  /** Runs one actor workflow with mutation helpers that cannot deadlock on the same lease. */
+  /**
+   * Runs one actor workflow with mutation helpers that cannot deadlock on the same lease. While another one is in
+   * progress it fails at once, or with `wait` only after a few seconds: what was read before may be outdated by then.
+   */
   async runActorOperation<T>(
     actor: CampaignActor,
-    operation: (mutations: CampaignActorMutations) => Promise<T>
+    operation: (mutations: CampaignActorMutations) => Promise<T>,
+    options: { wait?: boolean } = {}
   ): Promise<T> {
-    return this.withActorMutation(actor.id, (assertOwned) =>
+    const run = (assertOwned: () => Promise<void>) =>
       operation({
         assertOwned,
         clearCurrentReview: async (chatId, reviewId) => {
           await assertOwned()
           await this.clearCurrentReviewUnlocked(chatId, actor.id, reviewId)
         },
+        hasCurrentReview: async (chatId) => {
+          await assertOwned()
+          return (await this.client.exists(this.currentReviewKey(chatId, actor.id))) > 0
+        },
         isCurrentReview: async (chatId, reviewId) => {
           await assertOwned()
           return this.isCurrentReviewUnlocked(chatId, actor.id, reviewId)
         },
-        markCurrentReview: async (chatId, reviewId) => {
+        isDenied: async () => {
           await assertOwned()
-          await this.markCurrentReviewUnlocked(chatId, actor.id, reviewId)
+          return (await this.client.exists(this.userKey("user", actor.id))) > 0
+        },
+        markCurrentReview: async (chatId, reviewId, openReview) => {
+          await assertOwned()
+          await this.markCurrentReviewUnlocked(chatId, actor.id, reviewId, openReview)
+        },
+        openReview: async (chatId) => {
+          await assertOwned()
+          return this.openReviewUnlocked(chatId, actor.id)
+        },
+        openReviewWithoutCard: async (chatId, openReview) => {
+          await assertOwned()
+          await this.client.set(
+            this.openReviewKey(chatId, actor.id),
+            serializeOpenReview({ ...openReview, cardMessageId: null, isCardMissing: true }),
+            { EX: CAMPAIGN_REVIEW_RETENTION_SECONDS }
+          )
+        },
+        releasedAt: async () => {
+          await assertOwned()
+          const releasedAt = await this.client.get(this.userKey("user-allow", actor.id))
+          return releasedAt === null ? null : Number(releasedAt)
+        },
+        updateOpenReview: async (chatId, openReview) => {
+          await assertOwned()
+          await this.client.set(this.openReviewKey(chatId, actor.id), serializeOpenReview(openReview), {
+            KEEPTTL: true,
+            XX: true,
+          })
         },
         recordConfirmed: async (signals) => {
           await assertOwned()
@@ -559,7 +683,7 @@ export class CampaignReputation {
           await this.recordDeniedActorUnlocked(actor)
         },
       })
-    )
+    return this.withActorMutation(actor.id, run, options.wait ? ACTOR_OPERATION_WAIT_MS : 0)
   }
 
   private async recordConfirmedUnlocked(signals: CampaignConfirmationSignals, actor: CampaignActor): Promise<void> {
@@ -658,6 +782,7 @@ export class CampaignReputation {
         String(this.config.evidenceRetentionSeconds),
         String(cutoff),
         CAMPAIGN_REPUTATION_KEY_PREFIX,
+        String(this.now()),
       ],
     })
   }
@@ -668,11 +793,12 @@ export class CampaignReputation {
     const profileUsersKey = this.key("profile-users", profile)
     const cutoff = this.now() - this.config.evidenceRetentionSeconds * 1000
     await this.client.zRemRangeByScore(profileUsersKey, 0, cutoff)
-    const [deniedUser, allowedUser, profileAuthors] = await Promise.all([
+    const [deniedUser, allowedUser, sameNameAuthors] = await Promise.all([
       this.client.exists(this.userKey("user", actor.id)),
       this.client.exists(this.userKey("user-allow", actor.id)),
       this.client.zCard(profileUsersKey),
     ])
+    const profileAuthors = isDistinctiveProfileName(actor.firstName, actor.lastName) ? sameNameAuthors : 0
     return {
       deniedUser:
         (this.config.deniedUserHashes.has(this.userFingerprint(actor.id)) && allowedUser === 0) || deniedUser > 0,
@@ -731,9 +857,21 @@ export class CampaignReputation {
     return this.key(kind, this.reviewFingerprint(reviewId))
   }
 
-  private async markCurrentReviewUnlocked(chatId: number, actorId: number, reviewId: string): Promise<void> {
-    await this.client.set(this.currentReviewKey(chatId, actorId), this.reviewFingerprint(reviewId), {
-      EX: CAMPAIGN_REVIEW_RETENTION_SECONDS,
+  private async markCurrentReviewUnlocked(
+    chatId: number,
+    actorId: number,
+    reviewId: string,
+    openReview: CampaignOpenReview | undefined
+  ): Promise<void> {
+    const currentReviewKey = this.currentReviewKey(chatId, actorId)
+    const fingerprint = this.reviewFingerprint(reviewId)
+    if (!openReview) {
+      await this.client.set(currentReviewKey, fingerprint, { EX: CAMPAIGN_REVIEW_RETENTION_SECONDS })
+      return
+    }
+    await this.client.eval(MARK_CURRENT_REVIEW_SCRIPT, {
+      keys: [currentReviewKey, this.openReviewKey(chatId, actorId)],
+      arguments: [fingerprint, serializeOpenReview(openReview), String(CAMPAIGN_REVIEW_RETENTION_SECONDS)],
     })
   }
 
@@ -741,11 +879,29 @@ export class CampaignReputation {
     return (await this.client.get(this.currentReviewKey(chatId, actorId))) === this.reviewFingerprint(reviewId)
   }
 
+  /** Forgets a decided review together with the attempts it grouped, unless a newer one replaced it. */
   private async clearCurrentReviewUnlocked(chatId: number, actorId: number, reviewId: string): Promise<void> {
-    await this.client.eval(RELEASE_LEASE_SCRIPT, {
-      keys: [this.currentReviewKey(chatId, actorId)],
+    await this.client.eval(CLEAR_CURRENT_REVIEW_SCRIPT, {
+      keys: [this.currentReviewKey(chatId, actorId), this.openReviewKey(chatId, actorId)],
       arguments: [this.reviewFingerprint(reviewId)],
     })
+  }
+
+  private async openReviewUnlocked(chatId: number, actorId: number): Promise<CampaignOpenReview | null> {
+    const stored = await this.client.get(this.openReviewKey(chatId, actorId))
+    if (stored === null) return null
+    const [suspicion, mutedAt, isCardMissing] = stored.split(":").slice(3)
+    const [cardMessageId, attempts, firstAttemptAt] = stored.split(":").map(Number)
+    if (attempts === undefined || Number.isNaN(attempts) || !firstAttemptAt) return null
+    if (!cardMessageId && !isCardMissing) return null
+    return {
+      cardMessageId: cardMessageId || null,
+      attempts,
+      firstAttemptAt,
+      ...(suspicion === "high" || suspicion === "medium" ? { suspicion } : {}),
+      ...(mutedAt ? { mutedAt: Number(mutedAt) } : {}),
+      ...(isCardMissing ? { isCardMissing: true } : {}),
+    }
   }
 
   /** Claims a short decision lease unless this review already completed. */
@@ -801,20 +957,23 @@ export class CampaignReputation {
   }
 
   /** Marks a new member for either automatic first-post release or manual review. */
-  async markPending(chatId: number, actorId: number, state: CampaignPendingState = "first_post"): Promise<void> {
+  async markPending(chatId: number, actorId: number, state: CampaignPendingState = "unrestricted"): Promise<void> {
     await this.client.set(this.pendingKey(chatId, actorId), state, {
-      EX: state === "first_post" ? this.config.pendingMemberSeconds : CAMPAIGN_REVIEW_RETENTION_SECONDS,
+      EX:
+        state === "review" || state === "supervised"
+          ? CAMPAIGN_REVIEW_RETENTION_SECONDS
+          : this.config.pendingMemberSeconds,
     })
   }
 
-  /** Returns the active restriction state, accepting old pending markers as first-post state. */
+  /** Returns the pending state, accepting old pending markers as first-post state. */
   async pendingState(chatId: number, actorId: number): Promise<CampaignPendingState | null> {
     const state = await this.client.get(this.pendingKey(chatId, actorId))
     if (state === null) return null
-    return state === "review" ? "review" : "first_post"
+    return state === "review" || state === "supervised" || state === "unrestricted" ? state : "first_post"
   }
 
-  /** Clears the first-post marker after release or a failed restriction. */
+  /** Clears the pending state after release or a failed admission. */
   async clearPending(chatId: number, actorId: number): Promise<void> {
     await this.client.del(this.pendingKey(chatId, actorId))
   }

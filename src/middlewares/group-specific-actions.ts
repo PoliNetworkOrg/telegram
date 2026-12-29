@@ -5,8 +5,8 @@ import { logger } from "@/logger"
 import { Moderation } from "@/modules/moderation"
 import { type TelemetryContextFlavor, TrackedMiddleware } from "@/modules/telemetry"
 import { fmt, fmtUser } from "@/utils/format"
+import { ephemeral } from "@/utils/messages"
 import type { Context } from "@/utils/types"
-import { wait } from "@/utils/wait"
 
 const TARGET_GROUPS: Record<string, number> = {
   alloggi: -1001175999519,
@@ -88,17 +88,16 @@ export class GroupSpecificActions<C extends TelemetryContextFlavor<Context>> ext
           logger.error({ error: res.error }, "Failed to delete message in GroupSpecificActions middleware")
         }
 
-        const reply = await ctx.reply(
+        // only the author sees the notice, so it doesn't clutter the group
+        const notice = await ephemeral(
+          ctx,
           fmt(({ b, n }) => [b`${fmtUser(ctx.from)} you sent an invalid message`, b`Reason:`, n`${check.error}`], {
             sep: "\n",
-          }),
-          { disable_notification: false, reply_markup: { force_reply: true } }
+          })
         )
-
-        // delete error msg after 2 min without blocking the middleware stack
-        void wait(120_000)
-          .then(() => reply.delete())
-          .catch(() => {})
+        if (!notice) {
+          logger.warn({ chatId: ctx.chatId, userId }, "GroupSpecificActions: cannot send the rule notice")
+        }
       })
   }
 

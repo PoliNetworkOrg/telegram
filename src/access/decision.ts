@@ -11,9 +11,15 @@ export const NO_ACCESS: AccessEntry = { sub: null, permissions: new Set(), grant
 
 /** Why an action was allowed; recorded as the audit `basis` (RFC v3 §10.2). */
 export type DecisionBasis = "idp_permission" | "telegram_chat_admin"
-export type Decision = { allowed: boolean; basis: DecisionBasis | null }
+export type Decision = {
+  allowed: boolean
+  basis: DecisionBasis | null
+  /** Denied because the decision could not be made, not because access is missing: do not remember it. */
+  unavailable?: true
+}
 
 export const DENIED: Decision = { allowed: false, basis: null }
+export const UNAVAILABLE: Decision = { ...DENIED, unavailable: true }
 
 export function hasPermission(entry: AccessEntry, permission: Permission): boolean {
   if (entry.permissions.has(permission)) return true

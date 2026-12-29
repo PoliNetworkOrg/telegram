@@ -5,7 +5,10 @@ import { CAMPAIGN_TEST_SECRET, campaignTestFingerprint } from "./fixtures/campai
 
 const baseInput: CampaignSpamConfigInput = {
   fingerprintSecret: CAMPAIGN_TEST_SECRET,
-  quarantineDuration: "10m",
+  quarantineDurations: {
+    high: { first: "6h", repeat: "2d" },
+    medium: { first: "15m", repeat: "2h" },
+  },
   burstWindowSeconds: 600,
   burstAuthorThreshold: 3,
   burstChatThreshold: 2,
@@ -22,6 +25,11 @@ const baseInput: CampaignSpamConfigInput = {
   deniedButtonDomains: [],
   deniedViaBotIds: [],
 }
+
+const withFirstMute = (first: string): CampaignSpamConfigInput => ({
+  ...baseInput,
+  quarantineDurations: { ...baseInput.quarantineDurations, medium: { first, repeat: "2h" } },
+})
 
 describe("campaign spam config", () => {
   it("rejects invalid thresholds and retention settings", () => {
@@ -81,18 +89,12 @@ describe("campaign spam config", () => {
   })
 
   it("rejects restriction durations Telegram would interpret as permanent", () => {
-    expect(() => createCampaignSpamConfig({ ...baseInput, quarantineDuration: "0m" })).toThrow(
-      "at least 30 seconds and less than 366 days"
-    )
-    expect(() => createCampaignSpamConfig({ ...baseInput, quarantineDuration: "367d" })).toThrow(
-      "at least 30 seconds and less than 366 days"
-    )
+    expect(() => createCampaignSpamConfig(withFirstMute("0m"))).toThrow("at least 30 seconds and less than 366 days")
+    expect(() => createCampaignSpamConfig(withFirstMute("367d"))).toThrow("at least 30 seconds and less than 366 days")
     expect(() => createCampaignSpamConfig({ ...baseInput, pendingMemberSeconds: 366 * 86_400 + 1 })).toThrow(
       "must be less than 366 days"
     )
-    expect(() => createCampaignSpamConfig({ ...baseInput, quarantineDuration: "366d" })).toThrow(
-      "at least 30 seconds and less than 366 days"
-    )
-    expect(() => createCampaignSpamConfig({ ...baseInput, quarantineDuration: "365d" })).not.toThrow()
+    expect(() => createCampaignSpamConfig(withFirstMute("366d"))).toThrow("at least 30 seconds and less than 366 days")
+    expect(() => createCampaignSpamConfig(withFirstMute("365d"))).not.toThrow()
   })
 })

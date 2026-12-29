@@ -6,7 +6,7 @@ import { logger } from "@/logger"
 const generateMenu = MenuGenerator.getInstance().create<{
   messageId: number
   chatId: number
-}>("test-name", [
+}>("test-name", ({ chatId }) => chatId, [
   [
     {
       text: "🗑 Delete + 🚫 Ban",
