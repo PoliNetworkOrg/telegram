@@ -52,6 +52,34 @@ describe("getOverloadUser", () => {
       expect(res._unsafeUnwrap().reason).toBe(expected)
     })
 
+    it.each([
+      "@someone_else ads",
+      "@someone_else, ads",
+      " @someone_else",
+    ])("refuses a reason that starts with someone else's username: %j", async (text) => {
+      const [first, ...rest] = text.split(" ")
+      const res = await getOverloadUser(contextWith(null), reply(target), first, rest.join(" "))
+
+      expect(res._unsafeUnwrapErr().reply).toContain("@someone\\_else") // escaped for MarkdownV2
+    })
+
+    it("refuses a username when the replied author has none", async () => {
+      const res = await getOverloadUser(contextWith(null), reply({ ...target, username: undefined }), "@target")
+
+      expect(res.isErr()).toBe(true)
+    })
+
+    it.each([
+      ["@Target", "ads"],
+      ["spamming", "@someone_else"],
+      ["42", "warnings"],
+      ["@", "ads"],
+    ])("accepts the reason %s %s", async (first, second) => {
+      const res = await getOverloadUser(contextWith(null), reply(target), first, second)
+
+      expect(res._unsafeUnwrap()).toEqual({ user: target, reason: `${first} ${second}` })
+    })
+
     it("fails when the replied message has no author (a channel post)", async () => {
       const res = await getOverloadUser(contextWith(null), reply(undefined), "spam")
 
@@ -80,6 +108,23 @@ describe("getOverloadUser", () => {
 
       expect(getTelegramId).toHaveBeenCalledWith("@target")
       expect(res._unsafeUnwrap()).toEqual({ user: target, reason: "spam" })
+    })
+
+    it.each([
+      "target",
+      "Marco",
+      "1d",
+      "-42",
+      "4.2",
+      "@",
+      "@target,",
+    ])("refuses %s, which is neither an @username nor a user id", async (first) => {
+      vi.mocked(getTelegramId).mockResolvedValue(42)
+
+      const res = await getOverloadUser(contextWith(target), null, first, "spam")
+
+      expect(res.isErr()).toBe(true)
+      expect(getTelegramId).not.toHaveBeenCalled()
     })
 
     it("falls back to the stored user when they are no longer in the chat", async () => {

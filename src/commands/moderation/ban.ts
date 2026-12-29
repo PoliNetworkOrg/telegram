@@ -18,7 +18,7 @@ export const ban = new CommandsCollection<CommandAccess>("Banning")
         key: "reasonOrUser",
         optional: true,
         description:
-          "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to ban",
+          "If the message is a reply, this argument is the reason. Otherwise, it's the @username or user id of the user to ban",
       },
       { key: "reason", optional: true, description: "Optional reason to ban the user" },
     ],
@@ -32,10 +32,8 @@ export const ban = new CommandsCollection<CommandAccess>("Banning")
     handler: async ({ args, context, repliedTo, authorization }) => {
       const userOverload = await getOverloadUser(context, repliedTo, args.reasonOrUser, args.reason)
       if (userOverload.isErr()) {
-        const text = repliedTo ? "There was an error" : "Target user not found, please try replying to their message"
-        void ephemeral(context, text)
-
-        logger.error({ args, repliedTo }, `BAN: ${userOverload.error}`)
+        void ephemeral(context, userOverload.error.reply)
+        logger.error({ args, repliedTo }, `BAN: ${userOverload.error.message}`)
         return
       }
 
@@ -66,7 +64,7 @@ export const ban = new CommandsCollection<CommandAccess>("Banning")
         key: "reasonOrUser",
         optional: true,
         description:
-          "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to ban",
+          "If the message is a reply, this argument is the reason. Otherwise, it's the @username or user id of the user to ban",
       },
       { key: "reason", optional: true, description: "Optional reason to ban the user" },
     ],
@@ -80,10 +78,8 @@ export const ban = new CommandsCollection<CommandAccess>("Banning")
     handler: async ({ args, context, repliedTo, authorization }) => {
       const userOverload = await getOverloadUser(context, repliedTo, args.reasonOrUser, args.reason)
       if (userOverload.isErr()) {
-        const text = repliedTo ? "There was an error" : "Target user not found, please try replying to their message"
-        void ephemeral(context, text)
-
-        logger.error({ args, repliedTo }, `TBAN: ${userOverload.error}`)
+        void ephemeral(context, userOverload.error.reply)
+        logger.error({ args, repliedTo }, `TBAN: ${userOverload.error.message}`)
         return
       }
 

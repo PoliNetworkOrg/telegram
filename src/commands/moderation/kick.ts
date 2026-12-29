@@ -13,7 +13,7 @@ export const kick = new CommandsCollection<CommandAccess>("Kicking").createComma
       key: "reasonOrUser",
       optional: true,
       description:
-        "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to kick",
+        "If the message is a reply, this argument is the reason. Otherwise, it's the @username or user id of the user to kick",
     },
     { key: "reason", optional: true, description: "Optional reason to kick the user" },
   ],
@@ -27,10 +27,8 @@ export const kick = new CommandsCollection<CommandAccess>("Kicking").createComma
   handler: async ({ args, context, repliedTo, authorization }) => {
     const userOverload = await getOverloadUser(context, repliedTo, args.reasonOrUser, args.reason)
     if (userOverload.isErr()) {
-      const text = repliedTo ? "There was an error" : "Target user not found, please try replying to their message"
-      void ephemeral(context, text)
-
-      logger.error({ args, repliedTo }, `KICK: ${userOverload.error}`)
+      void ephemeral(context, userOverload.error.reply)
+      logger.error({ args, repliedTo }, `KICK: ${userOverload.error.message}`)
       return
     }
 
