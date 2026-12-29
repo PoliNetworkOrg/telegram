@@ -176,3 +176,10 @@ export function fmtDate(date: Date): string {
     minute: "2-digit",
   })
 }
+
+const languageNames = new Intl.DisplayNames("en", { type: "language" })
+
+/** The English name of a BCP 47 tag, e.g. "Simplified Chinese" for "zh-Hans". */
+export function fmtLanguage(tag: string): string {
+  return languageNames.of(tag) ?? tag
+}

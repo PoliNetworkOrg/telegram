@@ -30,7 +30,7 @@ export type Translation = { text: string; from: string }
 
 export type ItemMessage = {
   text: string | null
-  /** Only for a reported message that needed one. */
+  /** Only for a reported or suspicious message that needed one. */
   translation?: Translation
   /** What it carries besides the text, e.g. "photo". */
   media: string | null

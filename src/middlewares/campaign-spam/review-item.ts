@@ -29,6 +29,7 @@ export function campaignReviewItem(id: string, review: CampaignSpamReview, evide
     message: message
       ? {
           text: cut(message.text, MAX_TEXT),
+          ...(message.translation === undefined ? {} : { translation: message.translation }),
           media: null,
           sentAt: new Date(message.sentAt),
           url: message.undeletedUrl ?? null,

@@ -4,7 +4,7 @@ import { authorizeAction, type Decision, PERMISSION, type Permission } from "@/a
 import { backendFor } from "@/backend"
 import { type CallbackCtx, MenuGenerator } from "@/lib/menu"
 import { logger } from "@/logger"
-import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
+import { fmt, fmtChat, fmtDate, fmtLanguage, fmtUser } from "@/utils/format"
 import { modules } from ".."
 import { Moderation, moderatorFor } from "../moderation"
 import type { ItemChange } from "../moderation-items"
@@ -21,8 +21,6 @@ export type Report = {
 /** The card must also fit how it was resolved, within Telegram's 4096 characters. The dashboard shows it all. */
 const MAX_TRANSLATION = 2000
 
-const languageNames = new Intl.DisplayNames("en", { type: "language" })
-
 /**
  * Generate the initial text for a user report notification.
  *
@@ -37,7 +35,7 @@ export const getReportText = ({ translation, ...report }: Report, invite_link: s
       n`${b`Group:`} ${fmtChat(report.message.chat, invite_link)}`,
       n`${b`Target:`} ${fmtUser(report.message.from)}`,
       n`${b`Reporter:`} ${fmtUser(report.reporter)}`,
-      translation && b`Translated from ${languageNames.of(translation.from)}:`,
+      translation && b`Translated from ${fmtLanguage(translation.from)}:`,
       translation &&
         quote`${cut(translation.text, MAX_TRANSLATION)}${translation.text.length > MAX_TRANSLATION ? "…" : ""}`,
     ],

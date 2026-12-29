@@ -36,6 +36,17 @@ describe("campaign review card", () => {
     for (const reason of CAMPAIGN_SPAM_REASONS) expect(card.text).not.toContain(reason)
   })
 
+  it("shows the translation under the message, before its other details", () => {
+    const { text } = campaignSpamReviewCard(review(["campaign_lure"]), {
+      message: {
+        ...message("来收米"),
+        translation: { text: "Come and collect money", from: "zh-Hans" },
+        hiddenLinks: ["https://spam.example"],
+      },
+    })
+    expect(text).toContain("来收米\n🌐 Translated from Simplified Chinese:\nCome and collect money\n🔗 Hidden links")
+  })
+
   it("explains every reason the classifier can produce", () => {
     for (const reason of CAMPAIGN_SPAM_REASONS) {
       const { text } = campaignSpamReviewCard(review([reason]), { message: message("test") })
@@ -56,7 +67,10 @@ describe("campaign review card", () => {
     expect(card.text.slice(mention.offset, mention.offset + mention.length)).toBe("\\name$$$")
   })
 
-  it("stays within Telegram's limit in the worst case, decision included", () => {
+  it.each([
+    ["without a translation", undefined],
+    ["with a translation", { text: "c".repeat(4096), from: "zh-Hans" }],
+  ])("stays within Telegram's limit in the worst case %s, decision included", (_case, translation) => {
     const longestName = "收益四位数群演代实名".repeat(7).slice(0, 64)
     const target = { id: 8_999_999_999, is_bot: false, first_name: longestName, last_name: longestName }
     const handles = Array.from({ length: 10 }, (_, index) => `@${"h".repeat(31)}${index}`).join(" ")
@@ -72,6 +86,7 @@ describe("campaign review card", () => {
           topics: [...CAMPAIGN_TOPICS],
           hiddenLinks: Array.from({ length: 20 }, () => `https://example.com/${"a".repeat(1000)}`),
           undeletedUrl: "https://t.me/c/9999999999/999999",
+          translation,
           edit: { originalText: "b".repeat(4000), secondsAfterPost: 172_799 },
         },
         attempts: 99,
@@ -89,6 +104,7 @@ describe("campaign review card", () => {
       date: new Date(),
     })
     expect(resolved.text.length).toBeLessThanOrEqual(4096)
+    if (translation) expect(card.text).toContain("c".repeat(200))
   })
 
   it("does not list an endless word as a handle", () => {

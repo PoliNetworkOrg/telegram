@@ -18,7 +18,7 @@ import { type BanAllEntryPoint, isBanAllImmune } from "../moderation/ban-all-imm
 import type { KeptRestriction } from "../moderation/restriction"
 import type { ModerationAction, Moderator, PreDeleteResult } from "../moderation/types"
 import { grantedMessageItem, reportItem } from "../moderation-items/item"
-import { translateReported } from "../moderation-items/translate"
+import { translateForModerators } from "../moderation-items/translate"
 import type { ScheduledDeletions } from "../scheduled-deletions"
 import { type BanAll, getBanAllText } from "./ban-all"
 import { grantCreatedMenu, grantMessageMenu } from "./grants"
@@ -165,7 +165,7 @@ export class TgLogger extends Module<ModuleShared> {
     if (await this.reportStorage.has(reportKey).catch(() => false)) return "ALREADY_SENT"
     await this.reportStorage.write(reportKey, true).catch(() => {})
 
-    const translation = await translateReported(getText(message).text)
+    const translation = await translateForModerators(getText(message).text)
     const report = { message, reporter, ...(translation && { translation }) } as Report
     const reportText = getReportText(report, invite_link)
     const itemId = newKeyboardId()
