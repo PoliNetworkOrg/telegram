@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { fmt, fmtUser } from "@/utils/format"
+import { fmt, fmtLanguage, fmtUser } from "@/utils/format"
 
 // chars to escape:   _*[\]()~>#+\-=|{}.!`
 describe("fmt: message format utility", () => {
@@ -82,6 +82,11 @@ describe("fmt: message format utility", () => {
     )
   })
 
+  it("quotes every line, whatever it contains", () => {
+    const msg = fmt(({ n, quote }) => [n`Before`, quote`${"one.\n>two\n\nthree"}`, n`After`], { sep: "\n" })
+    expect(msg).toBe("Before\n>one\\.\n>\\>two\n>\n>three\nAfter")
+  })
+
   it("message merge", () => {
     const r1 = fmt(({ b }) => b`bold thing`)
     const r2 = fmt(({ i }) => i`italic thing`)
@@ -102,5 +107,12 @@ describe("fmt: message format utility", () => {
     expect(msg).toBe(
       "__everything underlined and _i need some italic for the *bold thing*_**__\n`some code is never wrong`great end"
     )
+  })
+})
+
+describe("fmtLanguage", () => {
+  it("names a language, and never throws on what is not a tag", () => {
+    expect(fmtLanguage("zh-Hans")).toBe("Simplified Chinese")
+    expect(fmtLanguage("fr-US-US")).toBe("fr-US-US")
   })
 })

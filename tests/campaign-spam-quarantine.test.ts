@@ -7,6 +7,7 @@ import { serviceBackend } from "@/backend"
 import { CampaignSpamGuard } from "@/middlewares/campaign-spam"
 import { EMPTY_CAMPAIGN_REPUTATION } from "@/middlewares/campaign-spam/classifier"
 import type { CampaignOpenReview } from "@/middlewares/campaign-spam/reputation"
+import { campaignSpamReviewKeyboard } from "@/middlewares/campaign-spam/review"
 import { campaignSpamReputation } from "@/middlewares/campaign-spam/service"
 import { Moderation } from "@/modules/moderation"
 import type { NewItem } from "@/modules/moderation-items"
@@ -14,7 +15,7 @@ import type { TelemetryContextFlavor } from "@/modules/telemetry"
 import { duration } from "@/utils/duration"
 import type { Context } from "@/utils/types"
 
-const { calls, moderationItems, mutations, storedMessage, tgLogger } = vi.hoisted(() => {
+const { calls, moderationItems, mutations, storedMessage, tgLogger, translate } = vi.hoisted(() => {
   const calls: string[] = []
   const track = <T>(name: string, result: T) =>
     vi.fn(async () => {
@@ -24,6 +25,10 @@ const { calls, moderationItems, mutations, storedMessage, tgLogger } = vi.hoiste
   return {
     calls,
     storedMessage: vi.fn(),
+    translate: vi.fn(async (_input: { text: string }): Promise<unknown> => {
+      calls.push("translate")
+      return { translation: null }
+    }),
     moderationItems: { open: vi.fn(async (_item: NewItem, _card: unknown) => {}) },
     tgLogger: {
       preserveEvidence: track<number | null>("preserveEvidence", 70),
@@ -49,7 +54,12 @@ const { calls, moderationItems, mutations, storedMessage, tgLogger } = vi.hoiste
 vi.mock("@/env", () => ({ env: { BOT_TOKEN: "test-token-for-campaign-fingerprints-123456" } }))
 vi.mock("@/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 vi.mock("@/backend", () => {
-  const client = { tg: { access: { resolve: { query: vi.fn().mockResolvedValue({}) } } } }
+  const client = {
+    tg: {
+      access: { resolve: { query: vi.fn().mockResolvedValue({}) } },
+      moderation: { translate: { mutate: translate } },
+    },
+  }
   return { serviceBackend: client, backendFor: () => client }
 })
 vi.mock("@/modules", () => ({ modules: { get: (name: string) => (name === "tgLogger" ? tgLogger : moderationItems) } }))
@@ -127,7 +137,7 @@ describe("campaign quarantine", () => {
     })
     await receive({ message: { text: "来收米 @some_handle" } })
 
-    expect(calls).toEqual(["preserveEvidence", "mute", "actionRequired", "markCurrentReview"])
+    expect(calls).toEqual(["preserveEvidence", "mute", "translate", "actionRequired", "markCurrentReview"])
     expect(lastCard()).toContain("来收米 @some_handle")
     expect(tgLogger.actionRequired).toHaveBeenCalledWith(expect.anything(), undefined, 70)
     expect(vi.mocked(Moderation.mute).mock.calls[0][3]?.raw).toBe("6h")
@@ -142,6 +152,26 @@ describe("campaign quarantine", () => {
     for (const reason of item.review?.reasons ?? []) expect(lastCard()).toContain(reason)
     expect(item.review?.reasons).not.toHaveLength(0)
     expect(card).toMatchObject({ messageId: 71, text: lastCard() })
+  })
+
+  it("translates the message on the card and for the dashboard, in place of the translation button", async () => {
+    const translation = { text: "Come and collect money", from: "zh-Hans" }
+    translate.mockResolvedValueOnce({ translation })
+    await receive({ message: { text: "来收米" } })
+
+    expect(translate.mock.calls[0][0]).toEqual({ text: "来收米" })
+    expect(lastCard()).toContain("Translated from Simplified Chinese:\nCome and collect money")
+    expect(moderationItems.open.mock.calls[0][0].message).toMatchObject({ text: "来收米", translation })
+    expect(campaignSpamReviewKeyboard).toHaveBeenCalledWith(expect.anything(), null, expect.any(String))
+  })
+
+  it("still sends the card, with the translation button, when the translation fails", async () => {
+    translate.mockRejectedValueOnce(new Error("backend down"))
+    await receive({ message: { text: "来收米" } })
+
+    expect(lastCard()).not.toContain("Translated from")
+    expect(moderationItems.open.mock.calls[0][0].message).not.toHaveProperty("translation")
+    expect(campaignSpamReviewKeyboard).toHaveBeenCalledWith(expect.anything(), "来收米", expect.any(String))
   })
 
   it("holds a returning account longer and retires its previous card", async () => {

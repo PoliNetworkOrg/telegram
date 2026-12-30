@@ -48,8 +48,12 @@ const report = {
 } as Report
 
 /** Sends a report card and returns a function that presses its buttons. */
-async function sendReport({ editFails = false, cardId = CARD_ID } = {}) {
-  const keyboard = await reportMenu(report)
+async function sendReport({
+  editFails = false,
+  cardId = CARD_ID,
+  translation = undefined as Report["translation"],
+} = {}) {
+  const keyboard = await reportMenu({ ...report, translation })
   const buttons = keyboard.inline_keyboard.flat()
   const answers: string[] = []
   const edits: string[] = []
@@ -112,6 +116,16 @@ describe("report menu", () => {
     expect(edits[0]).toContain("Ada")
     expect(answers).toEqual(["", "☑️ This report was already handled, or is too old"])
     expect(outcomes()).toEqual([{ outcome: "ban_all" }])
+  })
+
+  it("keeps the translation on a resolved card, cut to leave room for the resolution", async () => {
+    const { press, edits } = await sendReport({ translation: { text: ".".repeat(4096), from: "zh-Hans" } })
+    await press("Ignore", "Ada")
+
+    expect(edits[0]).toContain("*Translated from Simplified Chinese:*\n>\\.")
+    expect(edits[0]).toContain("…\n\\-\\-")
+    expect(edits[0]).toContain("Resolved by")
+    expect(edits[0].replaceAll("\\", "").length).toBeLessThan(4096)
   })
 
   it("does not ban after another moderator ignored the report", async () => {

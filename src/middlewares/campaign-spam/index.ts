@@ -6,6 +6,7 @@ import { newKeyboardId } from "@/lib/menu"
 import { logger } from "@/logger"
 import { modules } from "@/modules"
 import { automaticModerator, Moderation } from "@/modules/moderation"
+import { translateForModerators } from "@/modules/moderation-items/translate"
 import { measureForkDuration, type TelemetryContextFlavor, TrackedMiddleware } from "@/modules/telemetry"
 import { messageUrl } from "@/utils/chat"
 import { duration } from "@/utils/duration"
@@ -322,18 +323,25 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
     evidenceId?: number | null
   ): Promise<number | null> {
     try {
-      const chatInviteLink = await ctx.api
-        .getChat(review.chat.id)
-        .then((chat) => chat.invite_link)
-        .catch(() => undefined)
+      const [chatInviteLink, translation] = await Promise.all([
+        ctx.api
+          .getChat(review.chat.id)
+          .then((chat) => chat.invite_link)
+          .catch(() => undefined),
+        translateForModerators(evidence.message?.text ?? null),
+      ])
       const { first_name, last_name } = review.target
+      const shown: CampaignReviewEvidence = {
+        ...evidence,
+        ...(evidence.message && translation && { message: { ...evidence.message, translation } }),
+      }
       const itemId = newKeyboardId()
       const keyboard = await campaignSpamReviewKeyboard(
         review,
-        evidence.message?.text ?? `${first_name} ${last_name ?? ""}`,
+        translation ? null : (evidence.message?.text ?? `${first_name} ${last_name ?? ""}`),
         itemId
       )
-      const card = campaignSpamReviewCard(review, { ...evidence, chatInviteLink })
+      const card = campaignSpamReviewCard(review, { ...shown, chatInviteLink })
       const cardMessageId = await modules.get("tgLogger").actionRequired(card, keyboard, evidenceId)
       if (cardMessageId === null) {
         logger.error({ actorId: review.target.id }, "[CampaignSpam] Review could not be queued")
@@ -344,7 +352,7 @@ export class CampaignSpamGuard<C extends TelemetryContextFlavor<Context>> extend
         "[CampaignSpam] Moderator review queued"
       )
       // The buttons append the decision to the card's text, which only Telegram would send along with a press.
-      await modules.get("moderationItems").open(campaignReviewItem(itemId, review, evidence), {
+      await modules.get("moderationItems").open(campaignReviewItem(itemId, review, shown), {
         messageId: cardMessageId,
         text: card.text,
         entities: card.entities,

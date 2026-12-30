@@ -1,6 +1,7 @@
 import { blockquote, bold, code, expandableBlockquote, FormattedString, fmt, link } from "@grammyjs/parse-mode"
 import type { MessageEntity, User } from "grammy/types"
-import { fmtDate } from "@/utils/format"
+import type { Translation } from "@/modules/moderation-items/contract"
+import { fmtDate, fmtLanguage } from "@/utils/format"
 import type { CampaignSpamReason } from "./classifier"
 import { type CampaignTopic, matchCampaignTopics } from "./lexicon"
 import type { CampaignSpamReviewDraft } from "./review-payload"
@@ -9,6 +10,9 @@ import { type CampaignSuspicion, joinSuspicion, messageSuspicion } from "./suspi
 /** Together these keep the longest possible card, decision included, within Telegram's 4096 characters. */
 const MAX_MESSAGE_CHARACTERS = 500
 const MAX_ORIGINAL_CHARACTERS = 200
+const MAX_TRANSLATION_CHARACTERS = 1000
+/** What the translation leaves free: Telegram's limit, less the decision added later. */
+const MAX_TRANSLATED_CARD_CHARACTERS = 4096 - 250
 const MAX_LINK_CHARACTERS = 60
 const LONG_QUOTE_CHARACTERS = 300
 const MAX_LISTED_ITEMS = 5
@@ -22,6 +26,8 @@ const NON_LATIN_LETTER_PATTERN = /(?!\p{Script=Latin})\p{L}/u
 export type CampaignReviewEvidence = {
   message?: {
     text: string
+    /** The text in English, when it is in neither Italian nor English. */
+    translation?: Translation
     /** Destinations not visible in the text: hidden links and buttons. */
     hiddenLinks: string[]
     topics: CampaignTopic[]
@@ -185,7 +191,10 @@ function formatJoin(evidence: CampaignReviewEvidence): FormattedString | undefin
   return fmt`⏱ ${bold("Joined:")} ${joinedAt}, ${formatElapsed(secondsBeforeMessage)} before this message`
 }
 
-function formatMessage(message: NonNullable<CampaignReviewEvidence["message"]>): FormattedString[] {
+function formatMessage(
+  message: NonNullable<CampaignReviewEvidence["message"]>,
+  maxTranslation: number
+): FormattedString[] {
   const lines: FormattedString[] = []
   if (message.edit) {
     lines.push(
@@ -198,7 +207,13 @@ function formatMessage(message: NonNullable<CampaignReviewEvidence["message"]>):
   } else {
     lines.push(fmt`📝 ${bold("Message:")}`)
   }
-  lines.push(quote(message.text, MAX_MESSAGE_CHARACTERS))
+  // The translation says more to a moderator than the rest of a text they cannot read.
+  lines.push(quote(message.text, message.translation ? MAX_ORIGINAL_CHARACTERS : MAX_MESSAGE_CHARACTERS))
+  if (message.translation)
+    lines.push(
+      fmt`🌐 ${bold(`Translated from ${fmtLanguage(message.translation.from)}:`)}`,
+      quote(message.translation.text, maxTranslation)
+    )
   if (message.hiddenLinks.length > 0) {
     lines.push(fmt`🔗 ${bold("Hidden links and buttons:")}`)
     for (const url of message.hiddenLinks.slice(0, MAX_LISTED_ITEMS))
@@ -265,6 +280,16 @@ export function campaignSpamReviewCard(
   review: CampaignSpamReviewDraft,
   evidence: CampaignReviewEvidence = {}
 ): FormattedString {
+  if (!evidence.message?.translation) return layoutCard(review, evidence, 0)
+  const room = MAX_TRANSLATED_CARD_CHARACTERS - layoutCard(review, evidence, 0).text.length
+  return layoutCard(review, evidence, Math.min(room, MAX_TRANSLATION_CHARACTERS))
+}
+
+function layoutCard(
+  review: CampaignSpamReviewDraft,
+  evidence: CampaignReviewEvidence,
+  maxTranslation: number
+): FormattedString {
   const { message } = evidence
   const attempts = evidence.attempts ?? 1
   const { suspicion, reasons, topics } = describeCampaignReview(review, evidence)
@@ -286,7 +311,7 @@ export function campaignSpamReviewCard(
     ],
   ]
   if (message) {
-    sections.push(formatMessage(message))
+    sections.push(formatMessage(message, maxTranslation))
     if (topics.length > 0)
       sections.push([
         fmt`📖 ${bold("What it says")} (recognized from known slang):`,

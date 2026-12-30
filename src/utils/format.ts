@@ -48,6 +48,8 @@ type Formatters = {
   u: Formatter
   code: Formatter
   codeblock: Formatter
+  /** Whole lines only: put it alone in its string, with `sep: "\n"`. */
+  quote: Formatter
   spoiler: Formatter
   strikethrough: Formatter
   skip: Formatter
@@ -70,6 +72,10 @@ const formatters: Formatters = {
   spoiler: makeFormatter("||"),
   code: makeFormatter("`"),
   codeblock: makeFormatter("```\n"),
+  quote: (string, ...values) => {
+    const escaped = parseTemplateString(escapeMarkdownV2, string, ...values)
+    return `${BYPASS_ESCAPE}>${escaped.replace(/\r?\n/g, "\n>")}`
+  },
   skip: (str, ...val) => {
     const msg = `${BYPASS_ESCAPE}${parseTemplateString((s) => s, str, ...val)}`
     return msg
@@ -169,4 +175,15 @@ export function fmtDate(date: Date): string {
     hour: "2-digit",
     minute: "2-digit",
   })
+}
+
+const languageNames = new Intl.DisplayNames("en", { type: "language" })
+
+/** The English name of a BCP 47 tag, e.g. "Simplified Chinese" for "zh-Hans"; what is not a tag stays as it is. */
+export function fmtLanguage(tag: string): string {
+  try {
+    return languageNames.of(tag) ?? tag
+  } catch {
+    return tag
+  }
 }

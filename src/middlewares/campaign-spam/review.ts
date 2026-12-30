@@ -347,14 +347,18 @@ const campaignSpamReviewMenu = MenuGenerator.getInstance<Context>().create<strin
 )
 
 /**
- * Creates a review keyboard whose persisted callback state is authenticated and encrypted. Text in a script
- * moderators may not read also gets a translation button.
+ * Creates a review keyboard whose persisted callback state is authenticated and encrypted. `untranslated` is what the
+ * card shows without a translation: in a script moderators may not read, it gets a button that opens one.
  */
-export async function campaignSpamReviewKeyboard(review: CampaignSpamReview, reviewedText: string, keyboardId: string) {
+export async function campaignSpamReviewKeyboard(
+  review: CampaignSpamReview,
+  untranslated: string | null,
+  keyboardId: string
+) {
   const keyboard = await campaignSpamReviewMenu(
     sealCampaignSpamReview(review, campaignSpamConfig.fingerprintSecret),
     keyboardId
   )
-  const translationUrl = campaignTranslationUrl(reviewedText)
+  const translationUrl = untranslated && campaignTranslationUrl(untranslated)
   return translationUrl ? keyboard.row().url("🌐 Translate", translationUrl) : keyboard
 }

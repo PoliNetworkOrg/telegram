@@ -8,6 +8,7 @@ import { redis } from "@/redis"
 import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate, networkErrorCode } from "@/utils/bot-resilience"
 import { groupMessagesByChat, messageUrl, stripChatId } from "@/utils/chat"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
+import { getText } from "@/utils/messages"
 import { redactBotToken } from "@/utils/redact"
 import type { ModuleShared } from "@/utils/types"
 import { modules } from ".."
@@ -17,6 +18,7 @@ import { type BanAllEntryPoint, isBanAllImmune } from "../moderation/ban-all-imm
 import type { KeptRestriction } from "../moderation/restriction"
 import type { ModerationAction, Moderator, PreDeleteResult } from "../moderation/types"
 import { grantedMessageItem, reportItem } from "../moderation-items/item"
+import { translateForModerators } from "../moderation-items/translate"
 import type { ScheduledDeletions } from "../scheduled-deletions"
 import { type BanAll, getBanAllText } from "./ban-all"
 import { grantCreatedMenu, grantMessageMenu } from "./grants"
@@ -163,7 +165,8 @@ export class TgLogger extends Module<ModuleShared> {
     if (await this.reportStorage.has(reportKey).catch(() => false)) return "ALREADY_SENT"
     await this.reportStorage.write(reportKey, true).catch(() => {})
 
-    const report: Report = { message, reporter } as Report
+    const translation = await translateForModerators(getText(message).text)
+    const report = { message, reporter, ...(translation && { translation }) } as Report
     const reportText = getReportText(report, invite_link)
     const itemId = newKeyboardId()
     const reply_markup = await reportMenu(report, itemId)

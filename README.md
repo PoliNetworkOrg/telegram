@@ -80,9 +80,11 @@ existing BanAll and UnbanAll audit history, so previously banned targets work im
 
 Quarantined messages create an action-required review with `Confirm BanAll` and `Release` buttons. The guard forwards
 the message to that topic before deleting it, then replies to it with a card that explains, without detector jargon,
-who wrote it and where, what it says, what it said before an edit, and why it was flagged. For text in a non-Latin
-script, `Translate` opens Google Translate; the text leaves Telegram only when someone reading the topic presses it. The
-decision and its author are added to the card. If the mute or the card fails after the message was deleted, the
+who wrote it and where, what it says, what it said before an edit, and why it was flagged. A message in neither
+Italian nor English is followed by its English translation (see
+[Moderation from the dashboard](#moderation-from-the-dashboard)). Without one, and for a display name, text in a
+non-Latin script gets a `Translate` button that opens Google Translate: nothing is sent there until someone presses it.
+The decision and its author are added to the card. If the mute or the card fails after the message was deleted, the
 forwarded copy stays in the topic without a card.
 
 The card shows a suspicion level, defined in `src/middlewares/campaign-spam/suspicion.ts`, that also decides the mute:
@@ -176,6 +178,11 @@ The cards that wait for a moderator (user reports, campaign spam reviews, messag
 the admin dashboard, which can press the same buttons. `src/modules/moderation-items` keeps a record of each card,
 sealed in Redis, and sends its whole state to the backend's `tg.moderation.sync` whenever it changes. Updates wait in a
 queue that survives a restart, so a backend that is down, or does not know the procedure yet, only delays them.
+
+Before it posts a report or a spam review, the bot asks the backend for the message in English
+(`tg.moderation.translate`), which answers only for one in neither Italian nor English. The translation shows on the
+card, also once it is resolved, and travels to the dashboard with the card's state. Without an answer within 5 seconds
+the card goes out without it. A spam review asks only after the account is muted.
 
 A button pressed in the dashboard arrives on the WebSocket as `pressModerationButton` and runs the button's own
 callback, as the moderator's Telegram account and in the same per-user queue as presses in Telegram: permissions,
