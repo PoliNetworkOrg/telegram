@@ -407,6 +407,23 @@ describe("TgLogger reports", () => {
     expect(openItem.mock.calls[0][0]).not.toHaveProperty("message.translation")
   })
 
+  it("sends the report after 5 seconds even if the request can't be interrupted", async () => {
+    translate.mockImplementation(() => new Promise(() => {}))
+    const sendMessage = vi.fn().mockResolvedValue({ message_id: 71 })
+    const tgLogger = await logger(sendMessage)
+
+    vi.useFakeTimers()
+    try {
+      const sent = tgLogger.report(spanish, reporter)
+      await vi.advanceTimersByTimeAsync(4_900)
+      expect(sendMessage).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(200)
+      await expect(sent).resolves.toBe("SENT")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("asks for no translation of a message without text", async () => {
     translate.mockClear()
     const tgLogger = await logger(vi.fn().mockResolvedValue({ message_id: 71 }))

@@ -1,5 +1,6 @@
 import { serviceBackend } from "@/backend"
 import { logger } from "@/logger"
+import { withTimeout } from "@/utils/wait"
 import type { Translation } from "./contract"
 import { cut } from "./item"
 
@@ -27,8 +28,13 @@ export async function translateForModerators(text: string | null): Promise<Trans
   if (!text) return null
   try {
     const { moderation } = (serviceBackend as unknown as TranslateBackend).tg
-    const options = { signal: AbortSignal.timeout(TIMEOUT_MS) }
-    return (await moderation.translate.mutate({ text: cut(text, MAX_TEXT) }, options)).translation
+    // The signal alone is not enough: it does not interrupt the wait for a token, nor a request that tRPC shares with
+    // calls that have no signal.
+    const asked = moderation.translate.mutate(
+      { text: cut(text, MAX_TEXT) },
+      { signal: AbortSignal.timeout(TIMEOUT_MS) }
+    )
+    return (await withTimeout(asked, TIMEOUT_MS)).translation
   } catch (error) {
     logger.warn({ err: error }, "[Moderation] Cannot translate a message")
     return null
