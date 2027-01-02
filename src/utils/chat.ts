@@ -92,3 +92,30 @@ export function explicitReply(msg: Message): Message["reply_to_message"] {
 export function messageUrl(message: Pick<Message, "chat" | "message_id">): string {
   return `https://t.me/c/${stripChatId(message.chat.id)}/${message.message_id}`
 }
+
+/** The service messages worth naming to a moderator. */
+const SERVICE_MESSAGES: [keyof Message, string][] = [
+  ["new_chat_members", "someone joined the group"],
+  ["left_chat_member", "someone left the group"],
+  ["pinned_message", "a message was pinned"],
+  ["new_chat_title", "the group name changed"],
+  ["new_chat_photo", "the group photo changed"],
+  ["delete_chat_photo", "the group photo was removed"],
+  ["message_auto_delete_timer_changed", "the auto-delete timer changed"],
+  ["boost_added", "someone boosted the group"],
+  ["video_chat_scheduled", "a video chat was scheduled"],
+  ["video_chat_started", "a video chat started"],
+  ["video_chat_ended", "a video chat ended"],
+  ["video_chat_participants_invited", "someone was invited to a video chat"],
+  ["forum_topic_created", "a topic was created"],
+  ["forum_topic_edited", "a topic was edited"],
+  ["forum_topic_closed", "a topic was closed"],
+  ["forum_topic_reopened", "a topic was reopened"],
+]
+
+/** What a message that Telegram refuses to forward is, or `null` if the message does not tell. */
+export function describeUnforwardable(message: Message): string | null {
+  const service = SERVICE_MESSAGES.find(([field]) => message[field] !== undefined)
+  if (service) return `service message: ${service[1]}`
+  return message.has_protected_content ? "protected content" : null
+}

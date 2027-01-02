@@ -6,7 +6,7 @@ import { RedisFallbackAdapter } from "@/lib/redis-fallback-adapter"
 import { logger } from "@/logger"
 import { redis } from "@/redis"
 import { AUTOMATIC_LOG_INTERVAL_MS, IntervalGate, networkErrorCode } from "@/utils/bot-resilience"
-import { groupMessagesByChat, messageUrl, stripChatId } from "@/utils/chat"
+import { describeUnforwardable, groupMessagesByChat, messageUrl, stripChatId } from "@/utils/chat"
 import { fmt, fmtChat, fmtDate, fmtUser } from "@/utils/format"
 import { redactBotToken } from "@/utils/redact"
 import type { ModuleShared } from "@/utils/types"
@@ -146,11 +146,31 @@ export class TgLogger extends Module<ModuleShared> {
     return []
   }
 
-  /** Explains in a topic why some messages have no forwarded copy there. */
-  private async logMissingCopy(topicId: number, count: number): Promise<Message | null> {
-    return await this.log(
+  /** Explains in a topic why a message still in its group has no forwarded copy there, and links to it. */
+  private async logMissingCopy(topicId: number, message: Message): Promise<void> {
+    const kind = describeUnforwardable(message)
+    await this.log(
       topicId,
-      fmt(({ i }) => i`${count} message(s) without a copy: Telegram does not allow forwarding them`)
+      fmt(
+        ({ n, i, link }) => [
+          i`Telegram does not allow forwarding this message${kind ? ` (${kind})` : ""}`,
+          // The other chats have no links to their messages.
+          message.chat.type === "supergroup" ? n`👉 ${link("Open it in the group", messageUrl(message))}` : undefined,
+        ],
+        { sep: "\n" }
+      )
+    )
+  }
+
+  /** Explains why some messages about to be deleted have no forwarded copy. No links: they would soon be dead. */
+  private async logMissingDeletedCopies(messages: Message[]): Promise<Message | null> {
+    const kinds = [...new Set(messages.map(describeUnforwardable).filter((kind) => kind !== null))]
+    return await this.log(
+      this.topics.deletedMessages,
+      fmt(
+        ({ i }) =>
+          i`${messages.length} message(s) without a copy: Telegram does not allow forwarding them${kinds.length ? ` (${kinds.join("; ")})` : ""}`
+      )
     )
   }
 
@@ -180,7 +200,7 @@ export class TgLogger extends Module<ModuleShared> {
     await modules.get("moderationItems").open(reportItem(itemId, report), { messageId: reportMsg.message_id })
 
     const copies = await this.forward(this.topics.actionRequired, message.chat.id, [message.message_id])
-    if (!copies) await this.logMissingCopy(this.topics.actionRequired, 1)
+    if (!copies) await this.logMissingCopy(this.topics.actionRequired, message)
     return "SENT"
   }
 
@@ -280,20 +300,20 @@ export class TgLogger extends Module<ModuleShared> {
     if (!sent) return isAutomatic ? unloggedResult : null
 
     const forwardedIds: number[] = []
-    let unforwardableCount = 0
+    const unforwardable: Message[] = []
     for (const [chatId, mIds] of groupMessagesByChat(messages)) {
       if (mIds.length === 0) continue
       const ids = await this.forward(this.topics.deletedMessages, chatId, mIds)
       if (ids) forwardedIds.push(...ids)
-      else unforwardableCount += mIds.length
+      else unforwardable.push(...messages.filter((m) => m.chat.id === chatId))
     }
 
-    logger.debug({ forwardedIds, unforwardableCount }, "preDel")
+    logger.debug({ forwardedIds, unforwardableCount: unforwardable.length }, "preDel")
 
     const logMessageIds = [sent.message_id, ...forwardedIds]
-    if (unforwardableCount > 0) {
+    if (unforwardable.length > 0) {
       // they can still be deleted
-      const note = await this.logMissingCopy(this.topics.deletedMessages, unforwardableCount)
+      const note = await this.logMissingDeletedCopies(unforwardable)
       if (note) logMessageIds.push(note.message_id)
     } else if (forwardedIds.length === 0) {
       void this.shared.api.deleteMessage(this.groupId, sent.message_id).catch(() => {})
@@ -302,7 +322,7 @@ export class TgLogger extends Module<ModuleShared> {
 
     return {
       logMessageIds,
-      count: forwardedIds.length + unforwardableCount,
+      count: forwardedIds.length + unforwardable.length,
       link: `https://t.me/c/${stripChatId(this.groupId)}/${this.topics.deletedMessages}/${sent.message_id}`,
     }
   }
@@ -651,7 +671,7 @@ export class TgLogger extends Module<ModuleShared> {
             .get("moderationItems")
             .open(grantedMessageItem(itemId, props.message, props.from), { messageId: card.message_id })
         const copies = await this.forward(this.topics.grants, props.chat.id, [props.message.message_id])
-        if (!copies) await this.logMissingCopy(this.topics.grants, 1)
+        if (!copies) await this.logMissingCopy(this.topics.grants, props.message)
         return msg
       }
 

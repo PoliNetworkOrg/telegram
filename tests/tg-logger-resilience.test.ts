@@ -306,11 +306,29 @@ describe("TgLogger messages that cannot be forwarded", () => {
 
     await expect(tgLogger.report(message, moderator)).resolves.toBe("SENT")
     expect(sendMessage).toHaveBeenCalledTimes(2)
-    expect(sendMessage.mock.calls[1][1]).toContain("without a copy")
+    expect(sendMessage.mock.calls[1][1]).toBe(
+      "_Telegram does not allow forwarding this message_**\n👉 [Open it in the group](https://t\\.me/c/1001/5)"
+    )
     expect(openItem).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ kind: "report", target: { id: 42, name: "Target", username: null } }),
       { messageId: 71 }
     )
+  })
+
+  it.each([
+    [{ new_chat_members: [message.from] }, "service message: someone joined the group"],
+    [{ has_protected_content: true }, "protected content"],
+  ])("says what kind of message has no copy (%#)", async (fields, kind) => {
+    const { tgLogger, sendMessage } = await loggerRefusingForwards(UNFORWARDABLE[0])
+    const reported = { ...message, ...fields } as Message
+
+    await tgLogger.report({ ...reported, message_id: 6 }, moderator)
+    expect(sendMessage.mock.calls[1][1]).toContain(`\\(${kind}\\)`)
+    expect(sendMessage.mock.calls[1][1]).toContain("/c/1001/6)")
+
+    await tgLogger.preDelete([reported], "test", moderator)
+    expect(sendMessage.mock.calls[3][1]).toContain(`\\(${kind}\\)`)
+    expect(sendMessage.mock.calls[3][1]).not.toContain("t\\.me")
   })
 
   it("still treats a message that no longer exists as not found", async () => {
