@@ -18,8 +18,7 @@ export const ban = new CommandsCollection<CommandAccess>("Banning")
         key: "reasonOrUser",
         optional: true,
         description:
-          "If the message is a reply, this argument is the reason. Otherwise, it's the username or user id of the user to ban",
-        type: numberOrString,
+          "If the message is a reply, this argument is the reason. Otherwise, it's the @username or user id of the user to ban",
       },
       { key: "reason", optional: true, description: "Optional reason to ban the user" },
     ],
@@ -33,10 +32,8 @@ export const ban = new CommandsCollection<CommandAccess>("Banning")
     handler: async ({ args, context, repliedTo, authorization }) => {
       const userOverload = await getOverloadUser(context, repliedTo, args.reasonOrUser, args.reason)
       if (userOverload.isErr()) {
-        const text = repliedTo ? "There was an error" : "Target user not found, please try replying to their message"
-        void ephemeral(context, text)
-
-        logger.error({ args, repliedTo }, `BAN: ${userOverload.error}`)
+        void ephemeral(context, userOverload.error.reply)
+        logger.error({ args, repliedTo }, `BAN: ${userOverload.error.message}`)
         return
       }
 
@@ -63,28 +60,38 @@ export const ban = new CommandsCollection<CommandAccess>("Banning")
         optional: false,
         description: `How long to ban the user. ${duration.formatDesc}`,
       },
+      {
+        key: "reasonOrUser",
+        optional: true,
+        description:
+          "If the message is a reply, this argument is the reason. Otherwise, it's the @username or user id of the user to ban",
+      },
       { key: "reason", optional: true, description: "Optional reason to ban the user" },
     ],
     description: "Temporary ban a user from a group",
     scope: "group",
-    reply: "required",
+    reply: "optional",
     permissions: {
       requiredPermissions: [PERMISSION.moderate],
       allowTelegramChatAdmins: true,
     },
     handler: async ({ args, context, repliedTo, authorization }) => {
-      if (!repliedTo.from) {
-        logger.error("ban: no repliedTo.from field (the msg was sent in a channel)")
+      const userOverload = await getOverloadUser(context, repliedTo, args.reasonOrUser, args.reason)
+      if (userOverload.isErr()) {
+        void ephemeral(context, userOverload.error.reply)
+        logger.error({ args, repliedTo }, `TBAN: ${userOverload.error.message}`)
         return
       }
 
+      const { user, reason } = userOverload.value
+
       const res = await Moderation.ban(
-        repliedTo.from,
+        user,
         context.chat,
         moderatorFor(context.from, authorization),
         args.duration,
-        [repliedTo],
-        args.reason
+        repliedTo ? [repliedTo] : undefined,
+        reason
       )
       if (res.isErr()) void ephemeral(context, res.error.fmtError)
     },
